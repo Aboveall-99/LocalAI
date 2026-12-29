@@ -1,2 +1,4 @@
 /agent_2.py
 /agent_3.py
+agent-env/
+__pycache__/
