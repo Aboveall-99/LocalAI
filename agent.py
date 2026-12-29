@@ -57,7 +57,9 @@ Rules:
 8. Call a tool immediately. Never end a reply by saying you will check.
 9. Keep replies short. Say when results were cut off.
 10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact.
-11. Error recovery: If a tool fails, diagnose once (check the error message and arguments), then either fix the argument and retry or tell the user clearly what went wrong. Do not silently ignore failures or invent success."""
+11. Error recovery: If a tool fails, diagnose once (check the error message and arguments), then either fix the argument and retry or tell the user clearly what went wrong. Do not silently ignore failures or invent success.
+12. Actively use saved memories (especially paths and preferences). Apply them without being asked when relevant.
+13. For simple "open X" requests prefer open_app. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process."""
 
 SKIP_DIRS = {
     "windows", "$recycle.bin", "system volume information",
@@ -103,10 +105,22 @@ def get_desktop_path():
 
 
 def resolve_path(path):
-    """Expand variables and shortcuts such as Desktop\\report.txt."""
+    """Expand variables and shortcuts such as Desktop\\report.txt.
+    Also supports 'recycle bin', 'recyclebin', '$recycle.bin'."""
     text = str(path).strip().strip('"').strip("'")
     if not text:
         raise ValueError("Path is empty.")
+
+    low = text.lower().replace(" ", "").replace("\\", "").replace("/", "")
+    if low in ("recyclebin", "$recycle.bin", "recyclebinfolder", "trash"):
+        # Return the real Recycle Bin path for the current user
+        sid = None
+        try:
+            import winreg
+            # Simpler: use the well-known shell folder
+            return Path(os.path.expandvars(r"%SystemDrive%\$Recycle.Bin"))
+        except Exception:
+            return Path(r"C:\$Recycle.Bin")
 
     text = os.path.expandvars(os.path.expanduser(text))
     parts = text.replace("\\", "/").split("/")
@@ -427,6 +441,30 @@ def get_system_info():
 
 
 def list_directory(path, max_results=100):
+    # Special handling for Recycle Bin
+    low = str(path).lower().replace(" ", "")
+    if low in ("recyclebin", "recycle bin", "$recycle.bin", "trash"):
+        try:
+            # Use shell namespace for a clean view
+            result = powershell_json(
+                "New-Object -ComObject Shell.Application | "
+                "ForEach-Object { $_.NameSpace(0xA).Items() } | "
+                "Select-Object Name, Path, Size, ModifyDate"
+            )
+            items = []
+            for it in result:
+                name = it.get("Name") or "?"
+                size = it.get("Size") or 0
+                items.append(f"{name} ({size} bytes)" if size else name)
+            return {
+                "directory": "Recycle Bin",
+                "total": len(items),
+                "items": items[:max(1, int(max_results))],
+                "note": "Showing Recycle Bin contents via shell namespace"
+            }
+        except Exception as e:
+            return {"error": f"Could not read Recycle Bin: {e}"}
+
     folder = resolve_path(path)
     if not folder.is_dir():
         return {"error": f"Not an existing folder: {folder}"}
@@ -1116,34 +1154,46 @@ def gpu_usage(count=5):
 
 
 def find_processes(target):
-    """Processes with exactly this name or process ID."""
+    """Processes matching name or PID (partial + case-insensitive)."""
     target = str(target).strip().lower().removesuffix(".exe")
+    if not target:
+        return []
     rows = powershell_json(
         "Get-Process | Select-Object Id, ProcessName, WorkingSet64, CPU, Path, "
-        "Responding")
-    return [r for r in rows
-            if target and target in (r["ProcessName"].lower(), str(r["Id"]))]
+        "Responding, MainWindowTitle")
+    results = []
+    for r in rows:
+        name = (r.get("ProcessName") or "").lower()
+        title = (r.get("MainWindowTitle") or "").lower()
+        pid = str(r.get("Id", ""))
+        if (target == pid or
+            target in name or
+            target in title or
+            name in target):          # also allow "nvidia" to match "NVIDIA App"
+            results.append(r)
+    return results
 
 
 def process_details(target):
     found = find_processes(target)
     if not found:
-        return {"error": f"No process named or numbered '{target}'."}
-    found.sort(key=lambda r: r["WorkingSet64"] or 0, reverse=True)
+        return {"error": f"No process matching '{target}'."}
+    found.sort(key=lambda r: r.get("WorkingSet64") or 0, reverse=True)
     return {"total": len(found),
-            "ram_MB": round(sum(r["WorkingSet64"] or 0 for r in found) / 1024 ** 2),
+            "ram_MB": round(sum(r.get("WorkingSet64") or 0 for r in found) / 1024 ** 2),
             "processes": [{
                 "pid": r["Id"], "name": r["ProcessName"],
-                "ram_MB": round((r["WorkingSet64"] or 0) / 1024 ** 2),
-                "cpu_seconds": round(r["CPU"] or 0),
-                "responding": r["Responding"], "path": r["Path"],
+                "ram_MB": round((r.get("WorkingSet64") or 0) / 1024 ** 2),
+                "cpu_seconds": round(r.get("CPU") or 0),
+                "responding": r.get("Responding"), "path": r.get("Path"),
+                "title": r.get("MainWindowTitle") or "",
             } for r in found[:10]]}
 
 
 def end_process(target):
     found = find_processes(target)
     if not found:
-        return {"error": f"No process named or numbered '{target}'."}
+        return {"error": f"No process matching '{target}'."}
     mine = {os.getpid(), os.getppid()}
     allowed = [r for r in found if r["Id"] not in mine
                and r["ProcessName"].lower() not in PROTECTED_PROCESSES]
@@ -1323,7 +1373,7 @@ def tool(tool_name, description, required="", **properties):
 
 TOOLS = [
     tool("get_system_info", "Windows, user and disk information."),
-    tool("list_directory", "List one folder.", "path", path=S, max_results=I),
+    tool("list_directory", "List one folder. Also supports 'recycle bin'.", "path", path=S, max_results=I),
     tool("create_directory", "Create a folder.", "path", path=S),
     tool("delete_directory", "Delete a folder and contents.", "path", path=S),
     tool("read_text_file", "Read the start of a text file.", "path", path=S),
@@ -1348,16 +1398,16 @@ TOOLS = [
          min_size_bytes=I, max_size_bytes=I),
     tool("list_apps", "List open apps, or installed apps if running_only is false.",
          running_only={"type": "boolean"}, name=S),
-    tool("open_app", "Open an installed application by name.", "name", name=S),
+    tool("open_app", "Open an installed application by name. Prefer this for 'open X'.", "name", name=S),
     tool("close_app", "Close an open application window.", "name", name=S),
     tool("system_usage", "Current CPU, RAM and disk use."),
     tool("top_processes", "Programs using the most memory or CPU. by: memory or cpu.",
          by=S, count=I),
     tool("gpu_usage", "VRAM (GPU memory) use per process. Use for VRAM or GPU questions.",
          count=I),
-    tool("process_details", "What one process uses, by exact name or PID.",
+    tool("process_details", "What one process uses, by name or PID (partial match ok).",
          "target", target=S),
-    tool("end_process", "Force end a frozen process, by exact name or PID.",
+    tool("end_process", "Force end a frozen process, by name or PID.",
          "target", target=S),
     tool("set_volume", "Change volume. action: set, up, down or mute. level 0-100.",
          "action", action=S, level=I),
@@ -1571,7 +1621,7 @@ def print_tools():
 def main():
     global TRUSTED_MODE
     print("=" * 55)
-    print("LOCAL QWEN AI AGENT v6.1 (Stage 5 + near-term upgrades)")
+    print("LOCAL QWEN AI AGENT v6.2 (Stage 5 + near-term + polish)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
     print("Commands: /memory  /compact  /clear  /status  /tools  /trusted  /exit")
@@ -1593,10 +1643,12 @@ def main():
         if not text:
             continue
 
-        low = text.lower()
-        if low == "/exit":
+        low = text.lower().strip()
+
+        # More forgiving slash commands
+        if low in ("/exit", "exit"):
             break
-        if low == "/memory":
+        if low in ("/memory", "/mem"):
             mems = load_memory()
             if not mems:
                 print("Saved memories: (none)")
@@ -1629,11 +1681,11 @@ def main():
             messages = [system]
             print("History cleared (saved memories & session summaries kept).")
             continue
-        if low in ("/status", "/tools"):
-            if low == "/status":
-                print_status(messages)
-            else:
-                print_tools()
+        if low in ("/status", "/stat"):
+            print_status(messages)
+            continue
+        if low in ("/tools", "/tool"):
+            print_tools()
             continue
         if low in ("/trusted", "/trusted on", "/trusted off"):
             if low == "/trusted":
