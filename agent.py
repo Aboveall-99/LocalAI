@@ -919,6 +919,11 @@ def clip(data, encoding, limit=2500):
 def is_safe_command(command):
     """Return True if the command looks non-destructive."""
     cmd = command.strip()
+    # Chaining, pipes, redirects and sub-commands can hide destructive actions.
+    if re.search(r"[;|&<>`(){}\r\n]", cmd):
+        return False
+    if cmd.lower().startswith("ipconfig") and cmd.lower() not in ("ipconfig", "ipconfig /all"):
+        return False
     for pat in SAFE_COMMAND_PATTERNS:
         if re.match(pat, cmd, re.IGNORECASE):
             return True
@@ -1200,8 +1205,9 @@ def end_process(target):
     if not allowed:
         return {"error": "That is a protected process and will not be ended."}
 
-    ids = ", ".join(str(r["Id"]) for r in allowed)
-    print(f"\n  {allowed[0]['ProcessName']}: {len(allowed)} process(es), PID {ids}")
+    print()
+    for row in allowed:
+        print(f"  {row['ProcessName']}  (PID {row['Id']})")
     print("  Unsaved work in this program will be lost.")
     if input("  Force end? [y/N]: ").strip().lower() not in ("y", "yes"):
         return DECLINED
@@ -1298,6 +1304,115 @@ def power_action(action):
 
 
 # ============================================================
+# STAGE 6: DESKTOP AUTOMATION
+# The model cannot see the screen: the user names the window and position.
+# Emergency stop: slam the mouse into the top-left corner of the screen.
+# ============================================================
+
+def automation():
+    try:
+        import pyautogui
+    except ImportError:
+        raise RuntimeError("Run: python -m pip install pyautogui pillow")
+    pyautogui.FAILSAFE = True
+    pyautogui.PAUSE = 0.1
+    return pyautogui
+
+
+def act_in_window(window, description, action):
+    """Confirm, bring the window forward, check it is in front, then act."""
+    gui = automation()
+    wanted = str(window).strip().lower()
+    matches = [w for w in gui.getAllWindows() if wanted and wanted in w.title.lower()]
+    if not matches:
+        return {"error": f"No open window title contains '{window}'."}
+    if len(matches) > 1:
+        return {"error": "Several windows match. Ask which one.",
+                "windows": [w.title for w in matches[:10]]}
+    target = matches[0]
+
+    # Always asks, even when CONFIRM_DESTRUCTIVE is off.
+    print(f"\n  {description}\n  Window: {target.title}")
+    if input("  Do it? [y/N]: ").strip().lower() not in ("y", "yes"):
+        return DECLINED
+
+    try:
+        if target.isMinimized:
+            target.restore()
+        target.activate()
+    except Exception:
+        pass                      # the check below decides
+    time.sleep(0.7)
+    front = gui.getActiveWindow()
+    if front is None or front.title != target.title:
+        return {"error": "Could not bring that window to the front. Nothing was sent."}
+
+    try:
+        action(gui)
+    except gui.FailSafeException:
+        return {"error": "Emergency stop used. Do not retry."}
+    return {"success": True, "window": target.title,
+            "note": "Input was sent. The screen result was not checked."}
+
+
+def type_text(window, text):
+    text = str(text)
+    if not text or len(text) > 500:
+        return {"error": "Text must be 1 to 500 characters."}
+    if not all(" " <= c <= "~" for c in text):
+        return {"error": "Only plain characters on one line. Use press_keys for Enter."}
+    return act_in_window(window, f"Type: {text}",
+                         lambda gui: gui.write(text, interval=0.02))
+
+
+def press_keys(window, keys):
+    """keys such as 'enter' or 'ctrl+s'."""
+    names = [k.strip() for k in str(keys).lower().split("+") if k.strip()]
+    valid = automation().KEYBOARD_KEYS
+    if not names or any(k not in valid for k in names):
+        return {"error": f"Unknown key in '{keys}'."}
+    return act_in_window(window, f"Press: {'+'.join(names)}",
+                         lambda gui: gui.hotkey(*names))
+
+
+def click_at(window, x, y, button="left", clicks=1):
+    x, y, clicks = int(x), int(y), max(1, min(int(clicks), 2))
+    button = str(button).lower()
+    if button not in ("left", "right", "middle"):
+        return {"error": "Button must be left, right or middle."}
+    if not automation().onScreen(x, y):
+        return {"error": "That position is off the screen."}
+    return act_in_window(window, f"{button} click x{clicks} at ({x}, {y})",
+                         lambda gui: gui.click(x, y, clicks=clicks, button=button))
+
+
+def scroll_window(window, amount):
+    amount = max(-2000, min(int(amount), 2000))
+
+    def action(gui):
+        box = gui.getActiveWindow()
+        gui.moveTo(box.left + box.width // 2, box.top + box.height // 2)
+        gui.scroll(amount)
+
+    return act_in_window(window, f"Scroll {amount} (positive is up)", action)
+
+
+def mouse_position():
+    gui = automation()
+    print("\n  Point at the target. Reading the position in 4 seconds...")
+    time.sleep(4)
+    point = gui.position()
+    return {"x": point[0], "y": point[1]}
+
+
+def take_screenshot():
+    gui = automation()
+    path = get_desktop_path() / f"screenshot_{datetime.now():%Y%m%d_%H%M%S}.png"
+    gui.screenshot().save(path)
+    return {"success": True, "saved": str(path)}
+
+
+# ============================================================
 # LOAD ONLY THE TOOLS A REQUEST NEEDS
 # ============================================================
 
@@ -1325,6 +1440,11 @@ TOOL_GROUPS = {
         r"volume|sound|audio|mute|unmute|louder|quieter|brightness|brighter|dim\w*|"
         r"screen|lock|sleep|shut\s*down|restart|reboot|cancel|power",
         "set_volume set_brightness power_action"),
+    "desktop_control": (
+        r"click|double.?click|type|press|keys?|mouse|cursor|screenshot|screen\s*shot|"
+        r"scroll|hotkey|shortcut|window",
+        "type_text press_keys click_at scroll_window mouse_position take_screenshot "
+        "list_apps"),
 }
 ALWAYS = {
     "run_command", "search_filesystem", "list_directory",
@@ -1356,6 +1476,7 @@ FUNCTIONS = {f.__name__: f for f in (
     system_usage, top_processes, process_details, end_process,
     gpu_usage, set_volume, set_brightness, power_action,
     remember_fact, forget_fact,
+    type_text, press_keys, click_at, scroll_window, mouse_position, take_screenshot,
 )}
 
 S = {"type": "string"}
@@ -1415,6 +1536,16 @@ TOOLS = [
          level=I),
     tool("power_action", "action: lock, sleep, restart, shutdown or cancel.",
          "action", action=S),
+    tool("type_text", "Type text into a window (part of its title).", "window text",
+         window=S, text=S),
+    tool("press_keys", "Press a key or shortcut like ctrl+s in a window.",
+         "window keys", window=S, keys=S),
+    tool("click_at", "Click screen position x,y in a window. Never guess x or y.",
+         "window x y", window=S, x=I, y=I, button=S, clicks=I),
+    tool("scroll_window", "Scroll a window; positive is up, e.g. 500 or -500.",
+         "window amount", window=S, amount=I),
+    tool("mouse_position", "Read where the user is pointing."),
+    tool("take_screenshot", "Save a screenshot to the Desktop."),
     tool("largest_files",
          "Find the biggest files. Leave roots empty for the whole computer.",
          count=I, roots=A),
@@ -1621,7 +1752,7 @@ def print_tools():
 def main():
     global TRUSTED_MODE
     print("=" * 55)
-    print("LOCAL QWEN AI AGENT v6.2 (Stage 5 + near-term + polish)")
+    print("LOCAL QWEN AI AGENT v7 (Stage 6)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
     print("Commands: /memory  /compact  /clear  /status  /tools  /trusted  /exit")
