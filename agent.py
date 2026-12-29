@@ -2,6 +2,7 @@
 
 import ctypes
 import fnmatch
+import inspect
 import json
 import os
 import platform
@@ -126,6 +127,8 @@ def format_time(timestamp):
 # ============================================================
 
 MEMORY_FILE = Path.home() / ".qwen_agent_memory.json"
+MAX_MEMORIES = 30          # trigger automatic summarization above this count
+MAX_MEMORY_CHARS = 1800    # ~450 tokens max injected into system prompt
 
 
 def load_memory():
@@ -141,11 +144,51 @@ def save_memory(memories):
     MEMORY_FILE.write_text(json.dumps(memories, indent=2), encoding="utf-8")
 
 
+def summarize_memories(memories):
+    """Use Qwen3 to merge duplicates and condense old facts when memory grows too large."""
+    joined = "\n".join(f"- {m}" for m in memories)
+    prompt = (
+        "You are a memory compressor for a Windows file agent. "
+        "Merge duplicate or overlapping facts, keep the newest value when facts conflict, "
+        "preserve all exact file paths and user preferences, and return ONLY a JSON array "
+        "of 12 to 18 short, concise strings. No markdown, no explanation.\n\n"
+        f"Current memories:\n{joined}"
+    )
+    payload = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "think": False,
+        "keep_alive": KEEP_ALIVE,
+        "options": {"temperature": 0.1, "num_ctx": 6144},
+    }
+    try:
+        with post(payload) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        raw = data.get("message", {}).get("content", "").strip()
+        match = re.search(r"\[.*\]", raw, re.DOTALL)
+        if match:
+            condensed = [str(x).strip() for x in json.loads(match.group(0)) if str(x).strip()]
+            if condensed:
+                print(f"  [Memory auto-condensed: {len(memories)} -> {len(condensed)} items]")
+                return condensed
+    except Exception:
+        pass
+    return memories[-MAX_MEMORIES:]
+
+
 def build_system_prompt():
     memories = load_memory()
     if not memories:
         return {"role": "system", "content": SYSTEM_PROMPT}
-    notes = "\n".join(f"- {m}" for m in memories)
+    lines, used = [], 0
+    for m in reversed(memories):
+        line = f"- {m}"
+        if used + len(line) > MAX_MEMORY_CHARS:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    notes = "\n".join(reversed(lines))
     return {
         "role": "system",
         "content": f"{SYSTEM_PROMPT}\n\nSaved User Memory:\n{notes}",
@@ -158,10 +201,23 @@ def remember_fact(fact):
     if not fact:
         return {"error": "Fact cannot be empty."}
     memories = load_memory()
-    if fact not in memories:
-        memories.append(fact)
-        save_memory(memories[-50:])
-    return {"success": True, "saved": fact, "total_memories": len(memories)}
+
+    low = fact.lower()
+    memories = [m for m in memories if m.lower() != low and m.lower() not in low]
+    memories.append(fact)
+
+    summarized = False
+    if len(memories) > MAX_MEMORIES:
+        memories = summarize_memories(memories)
+        summarized = True
+
+    save_memory(memories)
+    return {
+        "success": True,
+        "saved": fact,
+        "total_memories": len(memories),
+        "auto_summarized": summarized,
+    }
 
 
 def forget_fact(keyword):
@@ -264,6 +320,50 @@ def delete_file(path):
         return DECLINED
     file_path.unlink()
     return {"success": True, "deleted": str(file_path)}
+
+
+def spell_check(text="", path=""):
+    """Check spelling in a text string or a text file using Windows' built-in dictionary."""
+    if path:
+        data = read_text_file(path, max_bytes=5000)
+        if "error" in data:
+            return data
+        text = data["content"]
+    text = str(text).strip()
+    if not text:
+        return {"error": "Provide text or a valid text file path to check."}
+
+    env = os.environ.copy()
+    env["SPELL_INPUT"] = text[:5000]
+    ps_script = (
+        "Add-Type -AssemblyName PresentationFramework; "
+        "$tb = New-Object System.Windows.Controls.TextBox; "
+        "$tb.SpellCheck.IsEnabled = $true; "
+        "$tb.Text = $env:SPELL_INPUT; "
+        "$idx = 0; $issues = @(); "
+        "while ($idx -lt $tb.Text.Length) { "
+        "  $err = $tb.GetNextSpellingErrorCharacterIndex($idx, 'Forward'); "
+        "  if ($err -lt 0) { break }; "
+        "  $len = $tb.GetSpellingErrorLength($err); "
+        "  $word = $tb.Text.Substring($err, $len); "
+        "  $sug = @($tb.GetSpellingError($err).Suggestions | Select-Object -First 4); "
+        "  $issues += [pscustomobject]@{word=$word; position=$err; suggestions=$sug}; "
+        "  $idx = $err + $len "
+        "}; "
+        "@($issues) | ConvertTo-Json -Compress"
+    )
+    done = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command",
+         "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + ps_script],
+        capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=30,
+    )
+    if done.returncode != 0:
+        return {"error": done.stderr.decode("utf-8", errors="replace")[:200]}
+    raw = done.stdout.decode("utf-8-sig", errors="replace").strip() or "[]"
+    issues = json.loads(raw)
+    if isinstance(issues, dict):
+        issues = [issues]
+    return {"misspelled_count": len(issues), "issues": issues[:50]}
 
 
 def final_target(source, destination):
@@ -951,6 +1051,9 @@ TOOL_GROUPS = {
         "create_directory delete_directory read_text_file create_text_file "
         "write_text_file delete_file copy_file move_file rename_file file_metadata "
         "recursive_scan bulk_operation create_zip extract_zip largest_files"),
+    "text": (
+        r"spell\w*|typo\w*|proofread\w*|grammar",
+        "spell_check"),
     "apps": (
         r"apps?|applications?|programs?|open|close|launch|start|installed|running",
         "list_apps open_app close_app"),
@@ -987,9 +1090,9 @@ def select_tools(messages):
 FUNCTIONS = {f.__name__: f for f in (
     get_system_info, list_directory, create_directory, delete_directory,
     read_text_file, create_text_file, write_text_file, delete_file,
-    copy_file, move_file, rename_file, file_metadata, search_filesystem,
-    recursive_scan, bulk_operation, create_zip, extract_zip, run_command,
-    largest_files, list_apps, open_app, close_app,
+    spell_check, copy_file, move_file, rename_file, file_metadata,
+    search_filesystem, recursive_scan, bulk_operation, create_zip, extract_zip,
+    run_command, largest_files, list_apps, open_app, close_app,
     system_usage, top_processes, process_details, end_process,
     gpu_usage, set_volume, set_brightness, power_action,
     remember_fact, forget_fact,
@@ -1019,6 +1122,8 @@ TOOLS = [
     tool("write_text_file", "Write or replace a text file.", "path content",
          path=S, content=S),
     tool("delete_file", "Delete a file.", "path", path=S),
+    tool("spell_check", "Check spelling in text or a file and suggest fixes.",
+         text=S, path=S),
     tool("copy_file", "Copy a file or folder.", "source destination",
          source=S, destination=S),
     tool("move_file", "Move a file or folder.", "source destination",
@@ -1076,7 +1181,11 @@ def execute_tool(name, arguments):
     if name not in FUNCTIONS:
         return {"error": f"Unknown tool: {name}"}
     try:
-        return FUNCTIONS[name](**arguments)
+        func = FUNCTIONS[name]
+        sig = inspect.signature(func)
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            arguments = {k: v for k, v in arguments.items() if k in sig.parameters}
+        return func(**arguments)
     except Exception as error:
         return {"error": f"{type(error).__name__}: {error}"}
 
@@ -1216,7 +1325,7 @@ def main():
     print("LOCAL QWEN AI AGENT v6 (Stage 5)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
-    print("Commands: /memory  /clear  /exit   (Ctrl+C stops a reply)")
+    print("Commands: /memory  /compact  /clear  /exit   (Ctrl+C stops a reply)")
     print("=" * 55)
     if is_admin():
         print("WARNING: running as administrator. Commands get full system access.")
@@ -1238,6 +1347,17 @@ def main():
         if text.lower() == "/memory":
             print("Saved memories:", load_memory() or "(none)")
             continue
+        if text.lower() == "/compact":
+            memories = load_memory()
+            if len(memories) < 2:
+                print("Not enough memories to compact.")
+            else:
+                condensed = summarize_memories(memories)
+                save_memory(condensed)
+                system = build_system_prompt()
+                messages[0] = system
+                print(f"Compacted to {len(condensed)} memories.")
+            continue
         if text.lower() == "/clear":
             system = build_system_prompt()
             messages = [system]
@@ -1248,7 +1368,8 @@ def main():
         trim_history(messages)
         try:
             process_message(messages)
-            messages[0] = build_system_prompt()
+            system = build_system_prompt()
+            messages[0] = system
         except (KeyboardInterrupt, EOFError):
             print("\nStopped.")
 
