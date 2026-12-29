@@ -62,7 +62,7 @@ Rules:
    Commands must not wait for keyboard input.
 8. Call a tool immediately. Never end a reply by saying you will check.
 9. Keep replies short. Say when results were cut off.
-10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact. Saved names and ages describe the user, never you. You are an AI with no age.
+10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact with a type, key and value. Entries under "About the user" describe the user, never you. You are an AI with no age.
 11. Error recovery: If a tool fails, diagnose once (check the error message and arguments), then either fix the argument and retry or tell the user clearly what went wrong. Do not silently ignore failures or invent success.
 12. Actively use saved memories (especially paths and preferences). Apply them without being asked when relevant.
 13. To open a folder or file use open_path; for an app use open_app. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process."""
@@ -210,21 +210,63 @@ MAX_MEMORIES = 40
 MAX_MEMORY_CHARS = 1800    # ~450 tokens max injected into system prompt
 
 
+CATEGORIES = {
+    "user": "About the user",
+    "assistant": "About you (Parrylex)",
+    "preference": "How the user wants you to behave",
+    "path": "Saved folders and files",
+    "note": "Other notes",
+}
+PATH_PATTERN = re.compile(r"^([A-Za-z]:|%\w+%|~)\s*[\\/]")
+
+
+def clean_entry(kind="", key="", value=""):
+    """Put a memory into one category with a predictable key."""
+    kind = str(kind).lower().strip()
+    key = re.sub(r"\W+", "_", str(key).lower()).strip("_")
+    value = str(value).strip()
+
+    for prefix, owner in (("user_", "user"), ("parrylex_", "assistant"),
+                          ("assistant_", "assistant")):
+        if key.startswith(prefix):
+            kind, key = owner, key[len(prefix):]
+
+    if PATH_PATTERN.match(value):
+        value = re.sub(r"^([A-Za-z]:)\s+(?=[\\/])", r"\1", value)
+        kind = "path"
+        if key in ("", "c", "d", "path"):
+            key = re.sub(r"\W+", "_", re.split(r"[\\/]", value.rstrip("\\/"))[-1]
+                         .lower()).strip("_")
+    if kind not in CATEGORIES:
+        kind = "note"
+    return {"type": kind, "key": key, "value": value}
+
+
 def load_memory():
-    if MEMORY_FILE.exists():
-        try:
-            data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
-            # Migrate old plain-string memories if present
-            if data and isinstance(data[0], str):
-                return [{"type": "note", "key": "", "value": m} for m in data]
-            return data
-        except Exception:
-            return []
-    return []
+    if not MEMORY_FILE.exists():
+        return []
+    try:
+        data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        entries = [clean_entry(value=m) if isinstance(m, str)
+                   else clean_entry(m.get("type", ""), m.get("key", ""),
+                                    m.get("value", ""))
+                   for m in data]
+        return [e for e in entries if e["value"]]
+    except (OSError, ValueError, AttributeError, TypeError):
+        # Keep the unreadable file so the next save cannot destroy it.
+        spare = MEMORY_FILE.with_suffix(".corrupt")
+        os.replace(MEMORY_FILE, spare)
+        print(f"  Memory file was unreadable. Moved to {spare}")
+        return []
 
 
 def save_memory(memories):
-    MEMORY_FILE.write_text(json.dumps(memories, indent=2), encoding="utf-8")
+    """Keep one backup, and never leave a half-written file."""
+    if MEMORY_FILE.exists():
+        shutil.copy2(MEMORY_FILE, MEMORY_FILE.with_suffix(".bak"))
+    temp = MEMORY_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(memories, indent=2), encoding="utf-8")
+    os.replace(temp, MEMORY_FILE)
 
 
 def load_sessions():
@@ -284,7 +326,7 @@ def summarize_memories(memories):
         "Merge duplicate or overlapping facts, keep the newest value when facts conflict, "
         "preserve all exact file paths and user preferences, and return ONLY a JSON array "
         "of objects with keys type, key, value. Aim for 12-20 entries. "
-        "type should be one of: path, preference, note, fact. "
+        "type should be one of: user, assistant, preference, path, note. "
         "No markdown, no explanation.\n\n"
         f"Current memories:\n{joined}"
     )
@@ -351,7 +393,13 @@ def build_system_prompt(recent_user_text=""):
             lines.append(line)
             used += len(line) + 1
         if lines:
-            parts.append("Saved User Memory (most relevant first):\n" + "\n".join(lines))
+            block = ["Saved memory:"]
+            for kind, title in CATEGORIES.items():
+                group = [l for l in lines if l.startswith(f"- [{kind}]")]
+                if group:
+                    block.append(title + ":")
+                    block += [l.replace(f"[{kind}] ", "") for l in group]
+            parts.append("\n".join(block))
 
     if sessions:
         recent_notes = "\n".join(f"- {s}" for s in sessions)
@@ -360,62 +408,27 @@ def build_system_prompt(recent_user_text=""):
     return {"role": "system", "content": "\n\n".join(parts)}
 
 
-def remember_fact(fact="", type="note", key="", value=""):
-    """
-    Save a persistent user preference, path shortcut, or note across sessions.
-    Prefer structured form: type + key + value.
-    Falls back to treating the whole 'fact' string as a note.
-    """
-    if value:
-        entry = {
-            "type": str(type or "note").lower().strip() or "note",
-            "key": str(key or "").strip(),
-            "value": str(value).strip(),
-        }
-    else:
-        fact = str(fact).strip()
-        if not fact:
-            return {"error": "Fact cannot be empty."}
-        # Heuristic: "projects = D:\Work" or "path projects: D:\Work"
-        m = re.match(r"(?:(path|preference|note|fact)\s+)?(\w[\w\s-]*)\s*[:=]\s*(.+)", fact, re.I)
-        if m:
-            entry = {
-                "type": (m.group(1) or "note").lower(),
-                "key": m.group(2).strip(),
-                "value": m.group(3).strip(),
-            }
-        else:
-            entry = {"type": "note", "key": "", "value": fact}
+def remember_fact(fact="", type="", key="", value=""):
+    """Save a memory. The same category and key replaces the old value."""
+    value = str(value).strip() or str(fact).strip()
+    if not value:
+        return {"error": "Nothing to remember."}
+    entry = clean_entry(type, key, value)
 
-    if not entry["value"]:
-        return {"error": "Value cannot be empty."}
-
-    memories = load_memory()
-
-    # Remove exact duplicates (same type+key or same value)
-    low_val = entry["value"].lower()
-    low_key = entry["key"].lower()
-    memories = [
-        m for m in memories
-        if not (
-            (m.get("key", "").lower() == low_key and low_key and m.get("type") == entry["type"])
-            or m.get("value", "").lower() == low_val
-        )
-    ]
+    old = load_memory()
+    replaced = [m for m in old if entry["key"]
+                and (m["type"], m["key"]) == (entry["type"], entry["key"])]
+    memories = [m for m in old if m not in replaced
+                and m["value"].lower() != entry["value"].lower()]
     memories.append(entry)
-
-    summarized = False
     if len(memories) > MAX_MEMORIES:
         memories = summarize_memories(memories)
-        summarized = True
-
     save_memory(memories)
-    return {
-        "success": True,
-        "saved": entry,
-        "total_memories": len(memories),
-        "auto_summarized": summarized,
-    }
+
+    result = {"success": True, "saved": entry}
+    if replaced:
+        result["replaced"] = replaced[0]["value"]
+    return result
 
 
 def forget_fact(keyword):
@@ -1871,9 +1884,10 @@ TOOLS = [
     tool("run_command", "Run a PowerShell or CMD command. shell: powershell or cmd.",
          "command", command=S, shell=S, working_directory=S),
     tool("remember_fact",
-         "Save a user preference, frequent path, or fact. Prefer type+key+value "
-         "(type: path|preference|note|fact). Or pass a plain fact string.",
-         fact=S, type=S, key=S, value=S),
+         "Save or update a memory. type: user (facts about the user), assistant "
+         "(facts about you), preference, path or note. key: short label such as "
+         "name, age, address_as or games. Reuse a key to replace its value.",
+         "type key value", type=S, key=S, value=S),
     tool("forget_fact", "ONLY call when the user explicitly asks to forget or delete a saved memory.",
          "keyword", keyword=S),
 ]
@@ -2066,10 +2080,10 @@ def print_tools():
 def main():
     global TRUSTED_MODE, WEB_TAINTED
     print("=" * 55)
-    print("PARRYLEX v8 (Stage 7)")
+    print("PARRYLEX v9 (Stage 8)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
-    print("Commands: /memory  /compact  /clear  /status  /tools  /trusted  /exit")
+    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /exit")
     print("          (Ctrl+C stops a reply)")
     print("=" * 55)
     if is_admin():
@@ -2101,17 +2115,27 @@ def main():
             mems = load_memory()
             if not mems:
                 print("Saved memories: (none)")
+            for number, m in enumerate(mems, 1):
+                label = f"{m['key']}: " if m["key"] else ""
+                print(f"  {number}. [{m['type']}] {label}{m['value']}")
+            print("  /edit <number> <new value>   /delete <number>")
+            continue
+        command = low.split(" ", 1)[0]
+        if command in ("/edit", "/delete"):
+            words = text.split(maxsplit=2)
+            mems = load_memory()
+            number = int(words[1]) if len(words) > 1 and words[1].isdigit() else 0
+            if not 1 <= number <= len(mems) or (command == "/edit" and len(words) < 3):
+                print("Use /memory to see numbers, then /edit 2 new value or /delete 2.")
+                continue
+            if command == "/delete":
+                gone = mems.pop(number - 1)
+                print(f"Deleted: {gone['value']}")
             else:
-                print("Saved memories:")
-                for m in mems:
-                    t = m.get("type", "note")
-                    k = m.get("key", "")
-                    v = m.get("value", "")
-                    if k:
-                        print(f"  [{t}] {k}: {v}")
-                    else:
-                        print(f"  [{t}] {v}")
-            print("Recent sessions:", load_sessions() or "(none)")
+                mems[number - 1]["value"] = words[2]
+                print(f"Updated entry {number}.")
+            save_memory(mems)
+            messages[0] = system = build_system_prompt()
             continue
         if low == "/compact":
             memories = load_memory()
