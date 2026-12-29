@@ -1584,15 +1584,28 @@ class PageText(HTMLParser):
             self.parts.append(data.strip())
 
 
+# Tried in this order. Google is switched off inside the ddgs package.
+SEARCH_ENGINES = ("duckduckgo", "startpage", "yahoo")
+
+
 def search_ddgs(query):
-    """The ddgs package copes with search-engine changes better than we can."""
+    """Return (results, engine name), showing why an engine failed."""
     try:
         from ddgs import DDGS
-        return [{"title": r.get("title", ""), "url": r.get("href", ""),
-                 "snippet": r.get("body", "")}
-                for r in DDGS().text(query, max_results=5)]
-    except Exception:          # not installed, blocked or rate limited
-        return []
+    except ImportError:
+        print("    ddgs is missing: python -m pip install ddgs")
+        return [], ""
+    for engine in SEARCH_ENGINES:
+        try:
+            found = DDGS(timeout=8).text(query, backend=engine, max_results=5)
+        except Exception as error:      # blocked, rate limited or no results
+            print(f"    {engine} failed: {type(error).__name__}")
+            continue
+        results = [{"title": r.get("title", ""), "url": r.get("href", ""),
+                    "snippet": r.get("body", "")} for r in found]
+        if results:
+            return results, engine
+    return [], ""
 
 
 def search_wikipedia(query):
@@ -1616,7 +1629,7 @@ def web_search(query):
     if not query:
         return {"error": "Search query is empty."}
 
-    results, source = search_ddgs(query), "web"
+    results, source = search_ddgs(query)
     if not results:
         source = "Wikipedia only"
         results = search_wikipedia(query)
