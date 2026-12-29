@@ -33,6 +33,9 @@ LARGEST_TIME_LIMIT = 180    # seconds
 COMMAND_TIME_LIMIT = 120    # seconds
 CONFIRM_DESTRUCTIVE = True  # ask y/N before deleting or overwriting
 
+# Trusted mode: when True, safe commands skip confirmation
+TRUSTED_MODE = False
+
 OPTIONS = {
     "temperature": 0.1,
     "num_predict": 2048,    # a ceiling, not a target; 256 cut off tool calls
@@ -53,12 +56,39 @@ Rules:
    Commands must not wait for keyboard input.
 8. Call a tool immediately. Never end a reply by saying you will check.
 9. Keep replies short. Say when results were cut off.
-10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact."""
+10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact.
+11. Error recovery: If a tool fails, diagnose once (check the error message and arguments), then either fix the argument and retry or tell the user clearly what went wrong. Do not silently ignore failures or invent success."""
 
 SKIP_DIRS = {
     "windows", "$recycle.bin", "system volume information",
     "node_modules", ".git", "__pycache__", "appdata",
 }
+
+# Common non-destructive PowerShell / CMD patterns that may skip confirmation in trusted mode
+SAFE_COMMAND_PATTERNS = [
+    r"^Get-",
+    r"^Select-",
+    r"^Where-",
+    r"^Format-",
+    r"^Measure-",
+    r"^dir\b",
+    r"^ls\b",
+    r"^pwd\b",
+    r"^echo\b",
+    r"^type\b",
+    r"^cat\b",
+    r"^Write-Host\b",
+    r"^Write-Output\b",
+    r"^whoami\b",
+    r"^hostname\b",
+    r"^ipconfig\b",
+    r"^systeminfo\b",
+    r"^Get-Process\b",
+    r"^Get-Service\b",
+    r"^Get-ChildItem\b",
+    r"^Test-Path\b",
+    r"^Resolve-Path\b",
+]
 
 # ============================================================
 # PATHS
@@ -123,19 +153,51 @@ def format_time(timestamp):
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
 
 # ============================================================
-# PERSISTENT MEMORY & SESSION SUMMARIES
+# PROGRESS REPORTING
+# ============================================================
+
+class Progress:
+    """Lightweight terminal progress for long-running scans."""
+
+    def __init__(self, label="scanning"):
+        self.label = label
+        self.count = 0
+        self.last_print = 0.0
+        self.start = time.monotonic()
+
+    def tick(self, n=1):
+        self.count += n
+        now = time.monotonic()
+        # Print at most ~4 times per second
+        if now - self.last_print >= 0.25:
+            print(f"\r  {self.label}… {self.count:,} items", end="", flush=True)
+            self.last_print = now
+
+    def done(self, extra=""):
+        elapsed = time.monotonic() - self.start
+        msg = f"\r  {self.label}… {self.count:,} items  ({elapsed:.1f}s)"
+        if extra:
+            msg += f"  {extra}"
+        print(msg + " " * 10)  # clear residual characters
+
+# ============================================================
+# PERSISTENT MEMORY & SESSION SUMMARIES (structured)
 # ============================================================
 
 MEMORY_FILE = Path.home() / ".qwen_agent_memory.json"
 SESSIONS_FILE = Path.home() / ".qwen_agent_sessions.json"
-MAX_MEMORIES = 30          # trigger automatic summarization above this count
+MAX_MEMORIES = 40
 MAX_MEMORY_CHARS = 1800    # ~450 tokens max injected into system prompt
 
 
 def load_memory():
     if MEMORY_FILE.exists():
         try:
-            return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+            data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+            # Migrate old plain-string memories if present
+            if data and isinstance(data[0], str):
+                return [{"type": "note", "key": "", "value": m} for m in data]
+            return data
         except Exception:
             return []
     return []
@@ -190,12 +252,18 @@ def save_session_summary(messages):
 
 def summarize_memories(memories):
     """Use Qwen3 to merge duplicates and condense old facts when memory grows too large."""
-    joined = "\n".join(f"- {m}" for m in memories)
+    joined = "\n".join(
+        f"- [{m.get('type','note')}] {m.get('key','')}: {m.get('value','')}" if m.get("key")
+        else f"- [{m.get('type','note')}] {m.get('value','')}"
+        for m in memories
+    )
     prompt = (
         "You are a memory compressor for a Windows file agent. "
         "Merge duplicate or overlapping facts, keep the newest value when facts conflict, "
         "preserve all exact file paths and user preferences, and return ONLY a JSON array "
-        "of 12 to 18 short, concise strings. No markdown, no explanation.\n\n"
+        "of objects with keys type, key, value. Aim for 12-20 entries. "
+        "type should be one of: path, preference, note, fact. "
+        "No markdown, no explanation.\n\n"
         f"Current memories:\n{joined}"
     )
     payload = {
@@ -212,8 +280,8 @@ def summarize_memories(memories):
         raw = data.get("message", {}).get("content", "").strip()
         match = re.search(r"\[.*\]", raw, re.DOTALL)
         if match:
-            condensed = [str(x).strip() for x in json.loads(match.group(0)) if str(x).strip()]
-            if condensed:
+            condensed = json.loads(match.group(0))
+            if isinstance(condensed, list) and condensed:
                 print(f"  [Memory auto-condensed: {len(memories)} -> {len(condensed)} items]")
                 return condensed
     except Exception:
@@ -221,21 +289,47 @@ def summarize_memories(memories):
     return memories[-MAX_MEMORIES:]
 
 
-def build_system_prompt():
+def _memory_relevance(entry, recent_text):
+    """Simple keyword score so we inject the most useful memories."""
+    score = 0
+    text = (entry.get("key", "") + " " + entry.get("value", "")).lower()
+    recent = recent_text.lower()
+    for word in re.findall(r"\w{3,}", recent):
+        if word in text:
+            score += 2
+    # Prefer path and preference types
+    if entry.get("type") in ("path", "preference"):
+        score += 1
+    return score
+
+
+def build_system_prompt(recent_user_text=""):
     memories = load_memory()
     sessions = load_sessions()
     parts = [SYSTEM_PROMPT]
 
     if memories:
+        # Rank by relevance to the latest user message, fall back to recency
+        ranked = sorted(
+            memories,
+            key=lambda m: (_memory_relevance(m, recent_user_text), memories.index(m)),
+            reverse=True,
+        )
         lines, used = [], 0
-        for m in reversed(memories):
-            line = f"- {m}"
+        for m in ranked:
+            t = m.get("type", "note")
+            k = m.get("key", "")
+            v = m.get("value", "")
+            if k:
+                line = f"- [{t}] {k}: {v}"
+            else:
+                line = f"- [{t}] {v}"
             if used + len(line) > MAX_MEMORY_CHARS:
                 break
             lines.append(line)
             used += len(line) + 1
-        notes = "\n".join(reversed(lines))
-        parts.append(f"Saved User Memory:\n{notes}")
+        if lines:
+            parts.append("Saved User Memory (most relevant first):\n" + "\n".join(lines))
 
     if sessions:
         recent_notes = "\n".join(f"- {s}" for s in sessions)
@@ -244,16 +338,49 @@ def build_system_prompt():
     return {"role": "system", "content": "\n\n".join(parts)}
 
 
-def remember_fact(fact):
-    """Save a persistent user preference, path shortcut, or note across sessions."""
-    fact = str(fact).strip()
-    if not fact:
-        return {"error": "Fact cannot be empty."}
+def remember_fact(fact="", type="note", key="", value=""):
+    """
+    Save a persistent user preference, path shortcut, or note across sessions.
+    Prefer structured form: type + key + value.
+    Falls back to treating the whole 'fact' string as a note.
+    """
+    if value:
+        entry = {
+            "type": str(type or "note").lower().strip() or "note",
+            "key": str(key or "").strip(),
+            "value": str(value).strip(),
+        }
+    else:
+        fact = str(fact).strip()
+        if not fact:
+            return {"error": "Fact cannot be empty."}
+        # Heuristic: "projects = D:\Work" or "path projects: D:\Work"
+        m = re.match(r"(?:(path|preference|note|fact)\s+)?(\w[\w\s-]*)\s*[:=]\s*(.+)", fact, re.I)
+        if m:
+            entry = {
+                "type": (m.group(1) or "note").lower(),
+                "key": m.group(2).strip(),
+                "value": m.group(3).strip(),
+            }
+        else:
+            entry = {"type": "note", "key": "", "value": fact}
+
+    if not entry["value"]:
+        return {"error": "Value cannot be empty."}
+
     memories = load_memory()
 
-    low = fact.lower()
-    memories = [m for m in memories if m.lower() != low and m.lower() not in low]
-    memories.append(fact)
+    # Remove exact duplicates (same type+key or same value)
+    low_val = entry["value"].lower()
+    low_key = entry["key"].lower()
+    memories = [
+        m for m in memories
+        if not (
+            (m.get("key", "").lower() == low_key and low_key and m.get("type") == entry["type"])
+            or m.get("value", "").lower() == low_val
+        )
+    ]
+    memories.append(entry)
 
     summarized = False
     if len(memories) > MAX_MEMORIES:
@@ -263,7 +390,7 @@ def remember_fact(fact):
     save_memory(memories)
     return {
         "success": True,
-        "saved": fact,
+        "saved": entry,
         "total_memories": len(memories),
         "auto_summarized": summarized,
     }
@@ -273,7 +400,10 @@ def forget_fact(keyword):
     """Remove saved memories matching a keyword."""
     kw = str(keyword).strip().lower()
     memories = load_memory()
-    kept = [m for m in memories if kw not in m.lower()]
+    kept = [
+        m for m in memories
+        if kw not in m.get("key", "").lower() and kw not in m.get("value", "").lower()
+    ]
     save_memory(kept)
     return {"success": True, "removed": len(memories) - len(kept)}
 
@@ -292,6 +422,7 @@ def get_system_info():
         "desktop": str(get_desktop_path()),
         "disk_total_GB": round(disk.total / 1024 ** 3, 2),
         "disk_free_GB": round(disk.free / 1024 ** 3, 2),
+        "trusted_mode": TRUSTED_MODE,
     }
 
 
@@ -521,6 +652,7 @@ def search_filesystem(pattern="*", kind="both", roots=None, max_results=40,
     missing = [str(r) for r in search_roots if not r.is_dir()]
     stack = [r for r in search_roots if r.is_dir()]
     results, stopped = [], None
+    progress = Progress("scanning")
 
     while stack and not stopped:
         if time.monotonic() > deadline:
@@ -530,6 +662,7 @@ def search_filesystem(pattern="*", kind="both", roots=None, max_results=40,
             with os.scandir(stack.pop()) as entries:
                 for entry in entries:
                     try:
+                        progress.tick()
                         is_dir = entry.is_dir(follow_symlinks=False)
                         if is_dir and entry.name.lower() not in SKIP_DIRS:
                             # Skip Windows junctions (they can loop), keep OneDrive.
@@ -570,6 +703,7 @@ def search_filesystem(pattern="*", kind="both", roots=None, max_results=40,
         except OSError:
             continue
 
+    progress.done(f"→ {len(results)} matches")
     return {"count": len(results), "stopped_early": stopped,
             "missing_roots": missing, "results": results}
 
@@ -587,6 +721,7 @@ def largest_files(count=5, roots=None):
     limit = max(1, min(int(count), 20))
     top, skipped, complete = [], 0, True
     deadline = time.monotonic() + LARGEST_TIME_LIMIT
+    progress = Progress("scanning largest files")
 
     while stack:
         if time.monotonic() > deadline:
@@ -596,6 +731,7 @@ def largest_files(count=5, roots=None):
             with os.scandir(stack.pop()) as entries:
                 for entry in entries:
                     try:
+                        progress.tick()
                         info = entry.stat(follow_symlinks=False)
                         if entry.is_dir(follow_symlinks=False):
                             if getattr(info, "st_reparse_tag", 0) != 0xA0000003:
@@ -609,6 +745,7 @@ def largest_files(count=5, roots=None):
         except OSError:
             skipped += 1
 
+    progress.done()
     return {
         "scan_complete": complete,
         "unreadable_items": skipped,
@@ -624,12 +761,18 @@ def recursive_scan(path, max_results=100):
 
     limit = max(1, min(int(max_results), 200))
     results = []
+    progress = Progress(f"scanning {root.name}")
+
     for current, folders, files in os.walk(root):
         for name in folders + files:
             results.append(os.path.relpath(os.path.join(current, name), root))
+            progress.tick()
             if len(results) >= limit:
+                progress.done("limit reached")
                 return {"root": str(root), "limit_reached": True, "items": results}
         folders[:] = [f for f in folders if f.lower() not in SKIP_DIRS]
+
+    progress.done()
     return {"root": str(root), "limit_reached": False, "items": results}
 
 
@@ -735,7 +878,17 @@ def clip(data, encoding, limit=2500):
     return text[:limit // 2] + "\n...[cut]...\n" + text[-limit // 2:]
 
 
+def is_safe_command(command):
+    """Return True if the command looks non-destructive."""
+    cmd = command.strip()
+    for pat in SAFE_COMMAND_PATTERNS:
+        if re.match(pat, cmd, re.IGNORECASE):
+            return True
+    return False
+
+
 def run_command(command, shell="powershell", working_directory=""):
+    global TRUSTED_MODE
     command = str(command).strip()
     shell = str(shell).lower()
     if not command:
@@ -746,10 +899,15 @@ def run_command(command, shell="powershell", working_directory=""):
     if not folder.is_dir():
         return {"error": f"Not an existing folder: {folder}"}
 
-    # Always asks, even when CONFIRM_DESTRUCTIVE is off.
-    print(f"\n  {shell} command in {folder}:\n  {command}")
-    if input("  Run it? [y/N]: ").strip().lower() not in ("y", "yes"):
-        return DECLINED
+    # Skip confirmation for safe commands when trusted mode is on
+    skip_confirm = TRUSTED_MODE and is_safe_command(command)
+
+    if not skip_confirm:
+        print(f"\n  {shell} command in {folder}:\n  {command}")
+        if input("  Run it? [y/N]: ").strip().lower() not in ("y", "yes"):
+            return DECLINED
+    else:
+        print(f"\n  [trusted] {shell}: {command}")
 
     if shell == "powershell":
         arguments = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
@@ -1219,8 +1377,10 @@ TOOLS = [
          archive_path=S, destination=S),
     tool("run_command", "Run a PowerShell or CMD command. shell: powershell or cmd.",
          "command", command=S, shell=S, working_directory=S),
-    tool("remember_fact", "Save a user preference, frequent path, or fact across sessions.",
-         "fact", fact=S),
+    tool("remember_fact",
+         "Save a user preference, frequent path, or fact. Prefer type+key+value "
+         "(type: path|preference|note|fact). Or pass a plain fact string.",
+         fact=S, type=S, key=S, value=S),
     tool("forget_fact", "ONLY call when the user explicitly asks to forget or delete a saved memory.",
          "keyword", keyword=S),
 ]
@@ -1369,15 +1529,53 @@ def trim_history(messages):
         del messages[1:starts[-MAX_HISTORY_TURNS]]
 
 # ============================================================
+# STATUS / TOOLS COMMANDS
+# ============================================================
+
+def print_status(messages):
+    memories = load_memory()
+    sessions = load_sessions()
+    print("\n── Agent Status ──")
+    print(f"Model          : {MODEL}")
+    print(f"Trusted mode   : {'ON' if TRUSTED_MODE else 'OFF'}")
+    print(f"Confirm destructive : {'ON' if CONFIRM_DESTRUCTIVE else 'OFF'}")
+    print(f"Memory entries : {len(memories)}")
+    print(f"Session notes  : {len(sessions)}")
+    if sessions:
+        print(f"Last session   : {sessions[-1]}")
+    # Current tool group hint
+    recent = " ".join(m["content"] for m in messages if m["role"] == "user")[-2:]
+    active = []
+    for name, (words, _) in TOOL_GROUPS.items():
+        if re.search(rf"(?<!\w)(?:{words})(?!\w)", recent, re.IGNORECASE):
+            active.append(name)
+    print(f"Active groups  : {', '.join(active) if active else '(all / default)'}")
+    print(f"Always available: {', '.join(sorted(ALWAYS))}")
+    print("──────────────────")
+
+
+def print_tools():
+    print("\n── Available Tools ──")
+    for t in TOOLS:
+        fn = t["function"]
+        req = ", ".join(fn["parameters"].get("required", []))
+        print(f"  {fn['name']:<22} {fn['description']}")
+        if req:
+            print(f"    required: {req}")
+    print("─────────────────────")
+
+# ============================================================
 # MAIN
 # ============================================================
 
 def main():
+    global TRUSTED_MODE
     print("=" * 55)
-    print("LOCAL QWEN AI AGENT v6 (Stage 5)")
+    print("LOCAL QWEN AI AGENT v6.1 (Stage 5 + near-term upgrades)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
-    print("Commands: /memory  /compact  /clear  /exit   (Ctrl+C stops a reply)")
+    print("Commands: /memory  /compact  /clear  /status  /tools  /trusted  /exit")
+    print("          (Ctrl+C stops a reply)")
     print("=" * 55)
     if is_admin():
         print("WARNING: running as administrator. Commands get full system access.")
@@ -1394,13 +1592,27 @@ def main():
             break
         if not text:
             continue
-        if text.lower() == "/exit":
+
+        low = text.lower()
+        if low == "/exit":
             break
-        if text.lower() == "/memory":
-            print("Saved memories:", load_memory() or "(none)")
+        if low == "/memory":
+            mems = load_memory()
+            if not mems:
+                print("Saved memories: (none)")
+            else:
+                print("Saved memories:")
+                for m in mems:
+                    t = m.get("type", "note")
+                    k = m.get("key", "")
+                    v = m.get("value", "")
+                    if k:
+                        print(f"  [{t}] {k}: {v}")
+                    else:
+                        print(f"  [{t}] {v}")
             print("Recent sessions:", load_sessions() or "(none)")
             continue
-        if text.lower() == "/compact":
+        if low == "/compact":
             memories = load_memory()
             if len(memories) < 2:
                 print("Not enough memories to compact.")
@@ -1411,18 +1623,38 @@ def main():
                 messages[0] = system
                 print(f"Compacted to {len(condensed)} memories.")
             continue
-        if text.lower() == "/clear":
+        if low == "/clear":
             save_session_summary(messages)
             system = build_system_prompt()
             messages = [system]
             print("History cleared (saved memories & session summaries kept).")
             continue
+        if low in ("/status", "/tools"):
+            if low == "/status":
+                print_status(messages)
+            else:
+                print_tools()
+            continue
+        if low in ("/trusted", "/trusted on", "/trusted off"):
+            if low == "/trusted":
+                TRUSTED_MODE = not TRUSTED_MODE
+            elif "on" in low:
+                TRUSTED_MODE = True
+            else:
+                TRUSTED_MODE = False
+            print(f"Trusted mode is now {'ON' if TRUSTED_MODE else 'OFF'}.")
+            print("  (Safe read-only commands skip confirmation when ON)")
+            continue
 
         messages.append({"role": "user", "content": text})
         trim_history(messages)
         try:
+            # Rebuild system prompt with relevance to this user message
+            system = build_system_prompt(recent_user_text=text)
+            messages[0] = system
             process_message(messages)
-            system = build_system_prompt()
+            # Keep system prompt fresh after tools may have changed memory
+            system = build_system_prompt(recent_user_text=text)
             messages[0] = system
         except (KeyboardInterrupt, EOFError):
             print("\nStopped.")
