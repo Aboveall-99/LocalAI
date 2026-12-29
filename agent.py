@@ -65,7 +65,7 @@ Rules:
 10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact with a type, key and value. Entries under "About the user" describe the user, never you. You are an AI with no age.
 11. Error recovery: If a tool fails, diagnose once (check the error message and arguments), then either fix the argument and retry or tell the user clearly what went wrong. Do not silently ignore failures or invent success.
 12. Actively use saved memories (especially paths and preferences). Apply them without being asked when relevant.
-13. To open a folder or file use open_path; for an app use open_app. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process."""
+13. To open a folder or file use open_path; for an app use open_app with its name. Never guess a program path. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process."""
 
 SKIP_DIRS = {
     "windows", "$recycle.bin", "system volume information",
@@ -281,6 +281,11 @@ def load_sessions():
 def save_session_summary(messages):
     """Summarize the conversation on exit so the next session knows what happened."""
     if WEB_TAINTED:
+        asked = [m["content"][:80] for m in messages if m["role"] == "user"][-4:]
+        if asked:
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+            sessions = load_sessions() + [f"[{stamp}] You asked: " + "; ".join(asked)]
+            SESSIONS_FILE.write_text(json.dumps(sessions[-5:], indent=2), encoding="utf-8")
         return
     turns = [f"{m['role']}: {m['content']}" for m in messages
              if m["role"] in ("user", "assistant") and m.get("content")]
@@ -1046,6 +1051,17 @@ def list_apps(running_only=True, name=""):
     return {"total": len(apps), "apps": apps[:150]}
 
 
+def squash(text):
+    """Ignore case, spaces and punctuation when matching app names."""
+    return re.sub(r"[^a-z0-9+#]", "", str(text).lower())
+
+
+def exact_app(name, apps):
+    wanted = squash(name)
+    found = [a for a in apps if wanted and squash(a["Name"]) == wanted]
+    return found[0] if found else None
+
+
 def open_app(name):
     wanted = str(name).strip().lower()
     if not wanted:
@@ -1056,6 +1072,9 @@ def open_app(name):
     if "\\" in wanted or "/" in wanted:
         return open_path(name)
     apps = installed_apps()
+    exact = exact_app(wanted, apps)
+    if exact:
+        wanted = exact["Name"].lower()
     matches = ([a for a in apps if a["Name"].lower() == wanted]
                or [a for a in apps if wanted in a["Name"].lower()])
     if not matches:
@@ -1454,6 +1473,9 @@ def open_path(path):
     """Open a folder or file the way double-clicking it would."""
     target = resolve_path(path)
     if not target.exists():
+        if target.suffix.lower() in (".exe", ".lnk"):
+            name = re.split(r"[\\/]", str(path))[-1].rsplit(".", 1)[0]
+            return open_app(name)
         return {"error": f"Path does not exist: {target}"}
     if target.is_file() and target.suffix.lower() in RUNS_CODE:
         if input(f"\n  Run this program or script?\n  {target}\n  [y/N]: ") \
@@ -2034,6 +2056,10 @@ def process_message(messages):
 def trim_history(messages):
     """Keep the system prompt and the last few complete requests."""
     starts = [i for i, m in enumerate(messages) if m["role"] == "user"]
+    if starts:
+        for m in messages[:starts[-1]]:
+            if m["role"] == "tool" and len(m["content"]) > 700:
+                m["content"] = m["content"][:600] + " ...[older output trimmed]"
     if len(starts) > MAX_HISTORY_TURNS:
         del messages[1:starts[-MAX_HISTORY_TURNS]]
 
@@ -2109,6 +2135,24 @@ def main():
             press_key(0x5B)
             print("\nParrylex: Start menu key pressed.")
             continue
+        if re.search(r"\b(talk|discuss|did we|work).*\b(last|previous) "
+                     r"(session|time|conversation|chat)\b", low):
+            past = load_sessions()
+            answer = (f"Last saved session: {past[-1]}" if past
+                      else "I have no saved session summary yet.")
+            print(f"\nParrylex: {answer}")
+            messages += [{"role": "user", "content": text},
+                         {"role": "assistant", "content": answer}]
+            continue
+        if low.startswith("open "):
+            try:
+                app = exact_app(low[5:], installed_apps())
+            except Exception:
+                app = None            # let the model handle it
+            if app:
+                subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + app["AppID"]])
+                print(f"\nParrylex: Opening {app['Name']}.")
+                continue
         if low in ("/exit", "exit"):
             break
         if low in ("/memory", "/mem"):
