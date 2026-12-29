@@ -123,10 +123,11 @@ def format_time(timestamp):
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
 
 # ============================================================
-# PERSISTENT MEMORY
+# PERSISTENT MEMORY & SESSION SUMMARIES
 # ============================================================
 
 MEMORY_FILE = Path.home() / ".qwen_agent_memory.json"
+SESSIONS_FILE = Path.home() / ".qwen_agent_sessions.json"
 MAX_MEMORIES = 30          # trigger automatic summarization above this count
 MAX_MEMORY_CHARS = 1800    # ~450 tokens max injected into system prompt
 
@@ -142,6 +143,49 @@ def load_memory():
 
 def save_memory(memories):
     MEMORY_FILE.write_text(json.dumps(memories, indent=2), encoding="utf-8")
+
+
+def load_sessions():
+    if SESSIONS_FILE.exists():
+        try:
+            return json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+    return []
+
+
+def save_session_summary(messages):
+    """Summarize the conversation on exit so the next session knows what happened."""
+    turns = [f"{m['role']}: {m['content']}" for m in messages
+             if m["role"] in ("user", "assistant") and m.get("content")]
+    if len(turns) < 2:
+        return
+    transcript = "\n".join(turns[-12:])[:3000]
+    prompt = (
+        "Summarize what the user and assistant worked on in this session in 1-2 short "
+        "sentences (mention specific files, folders, or tasks). Return plain text only.\n\n"
+        f"{transcript}"
+    )
+    payload = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "think": False,
+        "keep_alive": KEEP_ALIVE,
+        "options": {"temperature": 0.1, "num_ctx": 6144},
+    }
+    try:
+        with post(payload) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        summary = data.get("message", {}).get("content", "").strip()
+        if summary:
+            sessions = load_sessions()
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+            sessions.append(f"[{stamp}] {summary}")
+            SESSIONS_FILE.write_text(json.dumps(sessions[-5:], indent=2), encoding="utf-8")
+            print("Session summary saved.")
+    except Exception:
+        pass
 
 
 def summarize_memories(memories):
@@ -179,20 +223,25 @@ def summarize_memories(memories):
 
 def build_system_prompt():
     memories = load_memory()
-    if not memories:
-        return {"role": "system", "content": SYSTEM_PROMPT}
-    lines, used = [], 0
-    for m in reversed(memories):
-        line = f"- {m}"
-        if used + len(line) > MAX_MEMORY_CHARS:
-            break
-        lines.append(line)
-        used += len(line) + 1
-    notes = "\n".join(reversed(lines))
-    return {
-        "role": "system",
-        "content": f"{SYSTEM_PROMPT}\n\nSaved User Memory:\n{notes}",
-    }
+    sessions = load_sessions()
+    parts = [SYSTEM_PROMPT]
+
+    if memories:
+        lines, used = [], 0
+        for m in reversed(memories):
+            line = f"- {m}"
+            if used + len(line) > MAX_MEMORY_CHARS:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        notes = "\n".join(reversed(lines))
+        parts.append(f"Saved User Memory:\n{notes}")
+
+    if sessions:
+        recent_notes = "\n".join(f"- {s}" for s in sessions)
+        parts.append(f"Recent Session Summaries (oldest to newest):\n{recent_notes}")
+
+    return {"role": "system", "content": "\n\n".join(parts)}
 
 
 def remember_fact(fact):
@@ -1054,6 +1103,9 @@ TOOL_GROUPS = {
     "text": (
         r"spell\w*|typo\w*|proofread\w*|grammar",
         "spell_check"),
+    "memory": (
+        r"forget|remove\s+memory|delete\s+memory|clear\s+memory",
+        "forget_fact"),
     "apps": (
         r"apps?|applications?|programs?|open|close|launch|start|installed|running",
         "list_apps open_app close_app"),
@@ -1068,7 +1120,7 @@ TOOL_GROUPS = {
 }
 ALWAYS = {
     "run_command", "search_filesystem", "list_directory",
-    "get_system_info", "remember_fact", "forget_fact",
+    "get_system_info", "remember_fact",
 }
 
 
@@ -1080,7 +1132,7 @@ def select_tools(messages):
         if re.search(rf"(?<!\w)(?:{words})(?!\w)", recent, re.IGNORECASE):
             wanted |= set(names.split())
     if not wanted:
-        return TOOLS
+        return [t for t in TOOLS if t["function"]["name"] != "forget_fact"]
     return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
 
 # ============================================================
@@ -1169,7 +1221,7 @@ TOOLS = [
          "command", command=S, shell=S, working_directory=S),
     tool("remember_fact", "Save a user preference, frequent path, or fact across sessions.",
          "fact", fact=S),
-    tool("forget_fact", "Delete saved memories matching a keyword.",
+    tool("forget_fact", "ONLY call when the user explicitly asks to forget or delete a saved memory.",
          "keyword", keyword=S),
 ]
 
@@ -1346,6 +1398,7 @@ def main():
             break
         if text.lower() == "/memory":
             print("Saved memories:", load_memory() or "(none)")
+            print("Recent sessions:", load_sessions() or "(none)")
             continue
         if text.lower() == "/compact":
             memories = load_memory()
@@ -1359,9 +1412,10 @@ def main():
                 print(f"Compacted to {len(condensed)} memories.")
             continue
         if text.lower() == "/clear":
+            save_session_summary(messages)
             system = build_system_prompt()
             messages = [system]
-            print("History cleared (saved memories kept).")
+            print("History cleared (saved memories & session summaries kept).")
             continue
 
         messages.append({"role": "user", "content": text})
@@ -1373,6 +1427,7 @@ def main():
         except (KeyboardInterrupt, EOFError):
             print("\nStopped.")
 
+    save_session_summary(messages)
     print("\nExiting agent.")
 
 
