@@ -35,7 +35,7 @@ CONFIRM_DESTRUCTIVE = True  # ask y/N before deleting or overwriting
 OPTIONS = {
     "temperature": 0.1,
     "num_predict": 2048,    # a ceiling, not a target; 256 cut off tool calls
-    "num_ctx": 8192,      # check with `ollama ps`
+    "num_ctx": 6144,        # check with `ollama ps`
     "top_k": 20,
     "top_p": 0.8,
 }
@@ -51,7 +51,8 @@ Rules:
 7. Prefer the file tools for file work. Use run_command for other tasks.
    Commands must not wait for keyboard input.
 8. Call a tool immediately. Never end a reply by saying you will check.
-9. Keep replies short. Say when results were cut off."""
+9. Keep replies short. Say when results were cut off.
+10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact."""
 
 SKIP_DIRS = {
     "windows", "$recycle.bin", "system volume information",
@@ -119,6 +120,57 @@ DECLINED = {"error": "The user declined this action."}
 
 def format_time(timestamp):
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
+
+# ============================================================
+# PERSISTENT MEMORY
+# ============================================================
+
+MEMORY_FILE = Path.home() / ".qwen_agent_memory.json"
+
+
+def load_memory():
+    if MEMORY_FILE.exists():
+        try:
+            return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+    return []
+
+
+def save_memory(memories):
+    MEMORY_FILE.write_text(json.dumps(memories, indent=2), encoding="utf-8")
+
+
+def build_system_prompt():
+    memories = load_memory()
+    if not memories:
+        return {"role": "system", "content": SYSTEM_PROMPT}
+    notes = "\n".join(f"- {m}" for m in memories)
+    return {
+        "role": "system",
+        "content": f"{SYSTEM_PROMPT}\n\nSaved User Memory:\n{notes}",
+    }
+
+
+def remember_fact(fact):
+    """Save a persistent user preference, path shortcut, or note across sessions."""
+    fact = str(fact).strip()
+    if not fact:
+        return {"error": "Fact cannot be empty."}
+    memories = load_memory()
+    if fact not in memories:
+        memories.append(fact)
+        save_memory(memories[-50:])
+    return {"success": True, "saved": fact, "total_memories": len(memories)}
+
+
+def forget_fact(keyword):
+    """Remove saved memories matching a keyword."""
+    kw = str(keyword).strip().lower()
+    memories = load_memory()
+    kept = [m for m in memories if kw not in m.lower()]
+    save_memory(kept)
+    return {"success": True, "removed": len(memories) - len(kept)}
 
 # ============================================================
 # TOOLS
@@ -911,7 +963,10 @@ TOOL_GROUPS = {
         r"screen|lock|sleep|shut\s*down|restart|reboot|cancel|power",
         "set_volume set_brightness power_action"),
 }
-ALWAYS = {"run_command", "search_filesystem", "list_directory", "get_system_info"}
+ALWAYS = {
+    "run_command", "search_filesystem", "list_directory",
+    "get_system_info", "remember_fact", "forget_fact",
+}
 
 
 def select_tools(messages):
@@ -937,6 +992,7 @@ FUNCTIONS = {f.__name__: f for f in (
     largest_files, list_apps, open_app, close_app,
     system_usage, top_processes, process_details, end_process,
     gpu_usage, set_volume, set_brightness, power_action,
+    remember_fact, forget_fact,
 )}
 
 S = {"type": "string"}
@@ -1006,6 +1062,10 @@ TOOLS = [
          archive_path=S, destination=S),
     tool("run_command", "Run a PowerShell or CMD command. shell: powershell or cmd.",
          "command", command=S, shell=S, working_directory=S),
+    tool("remember_fact", "Save a user preference, frequent path, or fact across sessions.",
+         "fact", fact=S),
+    tool("forget_fact", "Delete saved memories matching a keyword.",
+         "keyword", keyword=S),
 ]
 
 # ============================================================
@@ -1156,14 +1216,14 @@ def main():
     print("LOCAL QWEN AI AGENT v6 (Stage 5)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
-    print("Commands: /clear  /exit   (Ctrl+C stops a reply)")
+    print("Commands: /memory  /clear  /exit   (Ctrl+C stops a reply)")
     print("=" * 55)
     if is_admin():
         print("WARNING: running as administrator. Commands get full system access.")
     print("Loading model...")
     warm_up()
 
-    system = {"role": "system", "content": SYSTEM_PROMPT}
+    system = build_system_prompt()
     messages = [system]
 
     while True:
@@ -1175,15 +1235,20 @@ def main():
             continue
         if text.lower() == "/exit":
             break
+        if text.lower() == "/memory":
+            print("Saved memories:", load_memory() or "(none)")
+            continue
         if text.lower() == "/clear":
+            system = build_system_prompt()
             messages = [system]
-            print("History cleared.")
+            print("History cleared (saved memories kept).")
             continue
 
         messages.append({"role": "user", "content": text})
         trim_history(messages)
         try:
             process_message(messages)
+            messages[0] = build_system_prompt()
         except (KeyboardInterrupt, EOFError):
             print("\nStopped.")
 
