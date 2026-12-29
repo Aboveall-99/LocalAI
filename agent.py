@@ -44,7 +44,7 @@ OPTIONS = {
     "top_p": 0.8,
 }
 
-SYSTEM_PROMPT = """You are a practical Windows file agent.
+SYSTEM_PROMPT = """You are Parrylex, a practical Windows assistant. Call yourself Parrylex.
 Rules:
 1. Use tools for real file operations and never invent results.
 2. Paths may start with Desktop, Documents or Downloads, e.g. Desktop\\notes.txt.
@@ -1391,15 +1391,19 @@ def click_at(window, x, y, button="left", clicks=1):
                          lambda gui: gui.click(x, y, clicks=clicks, button=button))
 
 
-def scroll_window(window, amount):
-    amount = max(-2000, min(int(amount), 2000))
+def scroll_window(window, direction, amount=500):
+    direction = str(direction).lower()
+    if direction not in ("up", "down"):
+        return {"error": "Direction must be up or down."}
+    amount = min(abs(int(amount)), 2000)
+    amount = amount if direction == "up" else -amount
 
     def action(gui):
         box = gui.getActiveWindow()
         gui.moveTo(box.left + box.width // 2, box.top + box.height // 2)
         gui.scroll(amount)
 
-    return act_in_window(window, f"Scroll {amount} (positive is up)", action)
+    return act_in_window(window, f"Scroll {direction} ({abs(amount)})", action)
 
 
 def mouse_position():
@@ -1631,8 +1635,8 @@ TOOLS = [
          "window keys", window=S, keys=S),
     tool("click_at", "Click screen position x,y in a window. Never guess x or y.",
          "window x y", window=S, x=I, y=I, button=S, clicks=I),
-    tool("scroll_window", "Scroll a window; positive is up, e.g. 500 or -500.",
-         "window amount", window=S, amount=I),
+    tool("scroll_window", "Scroll a window up or down.", "window direction",
+         window=S, direction=S, amount=I),
     tool("mouse_position", "Read where the user is pointing."),
     tool("take_screenshot", "Save a screenshot to the Desktop."),
     tool("open_path", "Open a folder or file by its path, e.g. C:\\games.",
@@ -1719,7 +1723,7 @@ def ask_qwen(messages):
             piece = message.get("content", "")
             if piece:
                 if not content:
-                    print("\nAgent: ", end="")
+                    print("\nParrylex: ", end="")
                 print(piece, end="", flush=True)
                 content += piece
             calls += message.get("tool_calls", [])
@@ -1756,7 +1760,7 @@ def process_message(messages):
             print("\nStopped.")
             return
         except Exception as error:
-            print("\nAgent error:", error)
+            print("\nParrylex error:", error)
             return
 
         calls = message.get("tool_calls")
@@ -1775,7 +1779,7 @@ def process_message(messages):
             continue
         if not calls:
             if not message["content"].strip():
-                print("\nAgent: [Empty model response]")
+                print("\nParrylex: [Empty model response]")
             return
 
         for call in calls:
@@ -1794,7 +1798,7 @@ def process_message(messages):
             messages.append({"role": "tool", "tool_name": name,
                              "content": shorten(result)})
 
-    print("\nAgent: Stopped after too many tool steps. Type 'continue' to resume.")
+    print("\nParrylex: Stopped after too many tool steps. Type 'continue' to resume.")
 
 
 def trim_history(messages):
@@ -1810,7 +1814,7 @@ def trim_history(messages):
 def print_status(messages):
     memories = load_memory()
     sessions = load_sessions()
-    print("\n── Agent Status ──")
+    print("\n── Parrylex Status ──")
     print(f"Model          : {MODEL}")
     print(f"Trusted mode   : {'ON' if TRUSTED_MODE else 'OFF'}")
     print(f"Confirm destructive : {'ON' if CONFIRM_DESTRUCTIVE else 'OFF'}")
@@ -1846,7 +1850,7 @@ def print_tools():
 def main():
     global TRUSTED_MODE
     print("=" * 55)
-    print("LOCAL QWEN AI AGENT v7 (Stage 6)")
+    print("PARRYLEX v7 (Stage 6)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
     print("Commands: /memory  /compact  /clear  /status  /tools  /trusted  /exit")
@@ -1871,6 +1875,10 @@ def main():
         low = text.lower().strip()
 
         # More forgiving slash commands
+        if low in ("open start", "open start menu", "open the start menu"):
+            press_key(0x5B)
+            print("\nParrylex: Start menu key pressed.")
+            continue
         if low in ("/exit", "exit"):
             break
         if low in ("/memory", "/mem"):
@@ -1937,7 +1945,7 @@ def main():
             print("\nStopped.")
 
     save_session_summary(messages)
-    print("\nExiting agent.")
+    print("\nExiting Parrylex.")
 
 
 if __name__ == "__main__":
