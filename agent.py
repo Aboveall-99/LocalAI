@@ -56,10 +56,10 @@ Rules:
    Commands must not wait for keyboard input.
 8. Call a tool immediately. Never end a reply by saying you will check.
 9. Keep replies short. Say when results were cut off.
-10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact.
+10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact. Saved names and ages describe the user.
 11. Error recovery: If a tool fails, diagnose once (check the error message and arguments), then either fix the argument and retry or tell the user clearly what went wrong. Do not silently ignore failures or invent success.
 12. Actively use saved memories (especially paths and preferences). Apply them without being asked when relevant.
-13. For simple "open X" requests prefer open_app. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process."""
+13. To open a folder or file use open_path; for an app use open_app. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process."""
 
 SKIP_DIRS = {
     "windows", "$recycle.bin", "system volume information",
@@ -1029,6 +1029,11 @@ def open_app(name):
     wanted = str(name).strip().lower()
     if not wanted:
         return {"error": "App name is empty."}
+    if wanted in ("start", "start menu"):
+        press_key(0x5B)                       # Windows key
+        return {"success": True, "message": "Start menu key pressed."}
+    if "\\" in wanted or "/" in wanted:
+        return open_path(name)
     apps = installed_apps()
     matches = ([a for a in apps if a["Name"].lower() == wanted]
                or [a for a in apps if wanted in a["Name"].lower()])
@@ -1413,16 +1418,99 @@ def take_screenshot():
 
 
 # ============================================================
+# FOLDERS, SIZES AND RECYCLE BIN
+# ============================================================
+
+RUNS_CODE = {".exe", ".bat", ".cmd", ".ps1", ".msi", ".lnk", ".vbs", ".js",
+             ".com", ".scr", ".reg", ".hta", ".jar", ".py"}
+
+
+def open_path(path):
+    """Open a folder or file the way double-clicking it would."""
+    target = resolve_path(path)
+    if not target.exists():
+        return {"error": f"Path does not exist: {target}"}
+    if target.is_file() and target.suffix.lower() in RUNS_CODE:
+        if input(f"\n  Run this program or script?\n  {target}\n  [y/N]: ") \
+                .strip().lower() not in ("y", "yes"):
+            return DECLINED
+    os.startfile(target)
+    return {"success": True, "opened": str(target)}
+
+
+def folder_sizes(path):
+    """Total size of each item in a folder, including everything inside."""
+    root = resolve_path(path)
+    if not root.is_dir():
+        return {"error": f"Not an existing folder: {root}"}
+    deadline = time.monotonic() + LARGEST_TIME_LIMIT
+    sizes, complete = [], True
+    progress = Progress("measuring folders")
+
+    with os.scandir(root) as entries:
+        children = list(entries)
+    for child in children:
+        total, stack = 0, []
+        try:
+            info = child.stat(follow_symlinks=False)
+            if child.is_dir(follow_symlinks=False):
+                if getattr(info, "st_reparse_tag", 0) != 0xA0000003:
+                    stack = [child.path]
+            else:
+                total = info.st_size
+        except OSError:
+            complete = False
+        while stack:
+            if time.monotonic() > deadline:
+                complete = False
+                break
+            try:
+                with os.scandir(stack.pop()) as inner:
+                    for entry in inner:
+                        progress.tick()
+                        info = entry.stat(follow_symlinks=False)
+                        if entry.is_dir(follow_symlinks=False):
+                            if getattr(info, "st_reparse_tag", 0) != 0xA0000003:
+                                stack.append(entry.path)
+                        else:
+                            total += info.st_size
+            except OSError:
+                complete = False
+        sizes.append((total, child.name))
+    progress.done()
+
+    sizes.sort(reverse=True)
+    return {"folder": str(root), "complete": complete,
+            "total_GB": round(sum(n for n, _ in sizes) / 1024 ** 3, 2),
+            "items": [{"name": name, "size_MB": round(n / 1024 ** 2, 1)}
+                      for n, name in sizes[:30]]}
+
+
+def empty_recycle_bin():
+    """Permanently delete everything in the Recycle Bin."""
+    if input("\n  Permanently delete EVERYTHING in the Recycle Bin? [y/N]: ") \
+            .strip().lower() not in ("y", "yes"):
+        return DECLINED
+    left = powershell_json(
+        "Clear-RecycleBin -Force -ErrorAction SilentlyContinue; "
+        "(New-Object -ComObject Shell.Application).NameSpace(10).Items().Count")
+    if left and left[-1] == 0:
+        return {"success": True, "message": "The Recycle Bin is empty."}
+    return {"error": "Some items may still be in the Recycle Bin."}
+
+
+# ============================================================
 # LOAD ONLY THE TOOLS A REQUEST NEEDS
 # ============================================================
 
 TOOL_GROUPS = {
     "files": (
         r"files?|folders?|director\w*|desktop|documents?|downloads?|zip|delete|copy|"
-        r"move|rename|read|write|create|search|find|largest|biggest|\.\w{2,4}",
+        r"move|rename|read|write|create|search|find|largest|biggest|sizes?|space|storage|recycle|trash|bin|\.\w{2,4}",
         "create_directory delete_directory read_text_file create_text_file "
         "write_text_file delete_file copy_file move_file rename_file file_metadata "
-        "recursive_scan bulk_operation create_zip extract_zip largest_files"),
+        "recursive_scan bulk_operation create_zip extract_zip largest_files "
+        "folder_sizes empty_recycle_bin"),
     "text": (
         r"spell\w*|typo\w*|proofread\w*|grammar",
         "spell_check"),
@@ -1448,7 +1536,7 @@ TOOL_GROUPS = {
 }
 ALWAYS = {
     "run_command", "search_filesystem", "list_directory",
-    "get_system_info", "remember_fact",
+    "get_system_info", "remember_fact", "open_path",
 }
 
 
@@ -1476,6 +1564,7 @@ FUNCTIONS = {f.__name__: f for f in (
     system_usage, top_processes, process_details, end_process,
     gpu_usage, set_volume, set_brightness, power_action,
     remember_fact, forget_fact,
+    open_path, folder_sizes, empty_recycle_bin,
     type_text, press_keys, click_at, scroll_window, mouse_position, take_screenshot,
 )}
 
@@ -1546,6 +1635,11 @@ TOOLS = [
          "window amount", window=S, amount=I),
     tool("mouse_position", "Read where the user is pointing."),
     tool("take_screenshot", "Save a screenshot to the Desktop."),
+    tool("open_path", "Open a folder or file by its path, e.g. C:\\games.",
+         "path", path=S),
+    tool("folder_sizes", "Disk size of each subfolder. Use for folder sizes or storage.",
+         "path", path=S),
+    tool("empty_recycle_bin", "Permanently empty the Recycle Bin."),
     tool("largest_files",
          "Find the biggest files. Leave roots empty for the whole computer.",
          count=I, roots=A),
