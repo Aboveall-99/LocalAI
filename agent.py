@@ -3296,6 +3296,13 @@ def select_tools(messages):
     if continuation and len(user_turns) > 1:
         recent = user_turns[-2] + " " + recent
 
+    if requires_web_search(recent):
+        wanted = {"web_search"}
+        return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
+    if requires_gpu_usage(recent):
+        wanted = {"gpu_usage"}
+        return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
+
     file_context = bool(re.search(
         r"\b(?:files?|folders?|directories?|documents?|downloads?|desktop|"
         r"zip|archives?|paths?|recycle|trash|bin)\b|[A-Z]:[\\/]|\\\\|"
@@ -3380,6 +3387,59 @@ def select_tools(messages):
     if not wanted:
         wanted = FALLBACK_TOOLS
     return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
+
+
+def requires_web_search(text):
+    """Identify factual or time-sensitive questions that need web evidence."""
+    text = str(text)
+    local_metrics = re.search(
+        r"\b(?:usage|using|uses|consuming|process(?:es)?)\b.{0,40}"
+        r"\b(?:cpu|ram|memory|gpu|vram|disk)\b|"
+        r"\b(?:cpu|ram|memory|gpu|vram|disk)\b.{0,40}"
+        r"\b(?:usage|using|uses|process(?:es)?)\b",
+        text, re.IGNORECASE,
+    )
+    market_or_current_fact = re.search(
+        r"\b(?:latest|newest|today|recent|market|"
+        r"fastest|best|price|release|released|version|winner|won|award|"
+        r"game of the year|goty|news|score|result)\b",
+        text, re.IGNORECASE,
+    )
+    market_fact = re.search(
+        r"\b(?:market|fastest|best|price|release|released|version|winner|"
+        r"won|award|game of the year|goty|news|score|result)\b",
+        text, re.IGNORECASE,
+    )
+    if local_metrics and not market_fact:
+        return False
+    if market_or_current_fact:
+        return True
+    if (re.search(r"\bcurrent(?:ly)?\b", text, re.IGNORECASE)
+            and re.match(r"\s*(?:who|what|when|where|which)\b", text,
+                         re.IGNORECASE)):
+        return True
+    return bool(re.search(
+        r"\b(?:who|what|when|where|which)\b.{0,100}"
+        r"\b(?:person|people|game|games|product|products|company|"
+        r"president|ceo|release|version|price|award|winner)\b|"
+        r"\b(?:who is|who was|what is|what was|which is|which was)\b",
+        text, re.IGNORECASE,
+    ))
+
+
+def requires_gpu_usage(text):
+    """Identify local GPU metric requests that must use the dedicated tool."""
+    text = str(text)
+    has_gpu = re.search(r"\b(?:gpu|graphics card|vram|video memory)\b",
+                        text, re.IGNORECASE)
+    has_metrics = re.search(
+        r"\b(?:usage|using|utili[sz]ation|load|vram|video memory|"
+        r"gpu memory|memory used)\b",
+        text, re.IGNORECASE,
+    )
+    has_other_metrics = re.search(r"\b(?:cpu|ram|disk)\b",
+                                  text, re.IGNORECASE)
+    return bool(has_gpu and has_metrics and not has_other_metrics)
 
 # ============================================================
 # TOOL DEFINITIONS (kept short: they are sent on every request)
@@ -3807,6 +3867,47 @@ def recover_empty_request(messages):
 
 
 def process_message(messages):
+    user_text = next(
+        (str(message.get("content", "")) for message in reversed(messages)
+         if message.get("role") == "user"),
+        "",
+    ).strip()
+    if requires_web_search(user_text):
+        call = {"function": {
+            "name": "web_search", "arguments": {"query": user_text}
+        }}
+        print(f"\n  > web_search {json.dumps(call['function']['arguments'])[:200]}")
+        result = execute_tool("web_search", call["function"]["arguments"])
+        messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_name": "web_search", "content": shorten(result)},
+        ])
+        if "error" in result:
+            response = (
+                "I couldn't verify this from web search, so I can't give a "
+                f"factual answer: {result['error']}"
+            )
+            print("\nParrylex: " + response)
+            messages.append({"role": "assistant", "content": response})
+            return
+        print("    done")
+    elif requires_gpu_usage(user_text):
+        call = {"function": {
+            "name": "gpu_usage", "arguments": {"count": 5}
+        }}
+        print("\n  > gpu_usage {\"count\": 5}")
+        result = execute_tool("gpu_usage", call["function"]["arguments"])
+        messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_name": "gpu_usage", "content": shorten(result)},
+        ])
+        if "error" in result:
+            response = f"I couldn't read GPU usage: {result['error']}"
+            print("\nParrylex: " + response)
+            messages.append({"role": "assistant", "content": response})
+            return
+        print("    done")
+
     retried = nudged = False
     failed_calls = set()
     for _ in range(MAX_TOOL_ROUNDS):

@@ -29,6 +29,94 @@ class ToolRoutingTests(unittest.TestCase):
         self.assertIn("web_search", tools)
         self.assertNotIn("search_filesystem", tools)
 
+    def test_time_sensitive_factual_questions_route_only_to_web_search(self):
+        for request in (
+            "What's the current fastest GPU on the market?",
+            "What game won Game of the Year 2026?",
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(
+                    selected_tools(request) - {"plan_task"}, {"web_search"}
+                )
+
+    def test_local_usage_questions_do_not_require_web_search(self):
+        self.assertNotIn("web_search", selected_tools("Show my current GPU usage"))
+
+    def test_gpu_only_usage_routes_to_the_dedicated_tool(self):
+        self.assertEqual(
+            selected_tools("Show my current GPU usage") - {"plan_task"},
+            {"gpu_usage"},
+        )
+        combined = selected_tools("Show my CPU, RAM, and GPU usage")
+        self.assertTrue({"system_usage", "gpu_usage"} <= combined)
+
+    def test_gpu_only_request_reads_gpu_metrics_before_model_response(self):
+        messages = [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "Show my current GPU usage"},
+        ]
+
+        def answer_after_gpu_read(current_messages):
+            self.assertEqual(current_messages[-1]["tool_name"], "gpu_usage")
+            self.assertIn("nvidia_card_used_total", current_messages[-1]["content"])
+            return {"role": "assistant", "content": "GPU metrics are available."}
+
+        with patch.object(agent, "execute_tool", return_value={
+                "processes": [],
+                "nvidia_card_used_total": "NVIDIA GeForce RTX, 1200 MiB / 8192 MiB, 8 %",
+        }) as read_gpu:
+            with patch.object(agent, "ask_qwen", side_effect=answer_after_gpu_read):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    agent.process_message(messages)
+
+        read_gpu.assert_called_once_with("gpu_usage", {"count": 5})
+
+    def test_opening_a_website_does_not_trigger_fact_search(self):
+        self.assertFalse(
+            agent.requires_web_search("Open the NVIDIA driver download website")
+        )
+
+    def test_factual_question_searches_before_model_response(self):
+        messages = [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "What game won Game of the Year 2026?"},
+        ]
+
+        def answer_after_search(current_messages):
+            self.assertEqual(current_messages[-1]["tool_name"], "web_search")
+            self.assertIn("Example source", current_messages[-1]["content"])
+            return {"role": "assistant", "content": "The result says ..."}
+
+        with patch.object(agent, "execute_tool", return_value={
+                "source": "DuckDuckGo",
+                "results": [{"title": "Example source",
+                             "url": "https://example.com",
+                             "snippet": "Example result"}],
+        }) as search:
+            with patch.object(agent, "ask_qwen", side_effect=answer_after_search):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    agent.process_message(messages)
+
+        search.assert_called_once_with("web_search", {
+            "query": "What game won Game of the Year 2026?"
+        })
+
+    def test_failed_factual_search_does_not_allow_memory_answer(self):
+        messages = [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "What's the current fastest GPU?"},
+        ]
+
+        with patch.object(agent, "execute_tool", return_value={
+                "error": "Search failed."
+        }):
+            with patch.object(agent, "ask_qwen") as ask:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    agent.process_message(messages)
+
+        ask.assert_not_called()
+        self.assertIn("couldn't verify", messages[-1]["content"])
+
     def test_desktop_text_entry_exposes_ui_automation(self):
         tools = selected_tools("Write a message in Notepad")
 
@@ -491,7 +579,7 @@ class ToolRoutingTests(unittest.TestCase):
             )
 
         self.assertEqual(status, 0, output.getvalue())
-        self.assertIn("10/10 routing cases passed", output.getvalue())
+        self.assertIn("13/13 routing cases passed", output.getvalue())
 
     def test_model_eval_inspects_calls_without_executing_them(self):
         with tempfile.TemporaryDirectory() as temporary:

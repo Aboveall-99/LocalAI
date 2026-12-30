@@ -44,5 +44,20 @@
     "prompt": "Search the web for the current Python release",
     "expected_tools": ["web_search"],
     "excluded_tools": ["search_filesystem"]
+  },
+  {
+    "prompt": "What's the current fastest GPU on the market?",
+    "expected_tools": ["web_search"],
+    "excluded_tools": ["system_usage", "gpu_usage"]
+  },
+  {
+    "prompt": "What game won Game of the Year 2026?",
+    "expected_tools": ["web_search"],
+    "excluded_tools": ["search_filesystem", "system_usage", "gpu_usage"]
+  },
+  {
+    "prompt": "Show my current GPU usage",
+    "expected_tools": ["gpu_usage"],
+    "excluded_tools": ["system_usage", "top_processes"]
   }
 ]
