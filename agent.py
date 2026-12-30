@@ -3693,7 +3693,8 @@ def explicit_text_file_request(text):
     if goal_step:
         source = goal_step.group(1).strip()
     content = re.search(
-        r"\b(?:containing|with\s+(?:the\s+)?(?:text|content))\s+"
+        r"\b(?:containing|with)\s+"
+        r"(?:(?:the\s+)?(?:(?:unique|exact)\s+)?(?:phrase|text|content)\s+)?"
         r"(['\"])(.*?)\1(?:\s+using\s+(?:create_text_file|write_text_file))?"
         r"\s*[.!]?\s*$",
         source, re.IGNORECASE | re.DOTALL,

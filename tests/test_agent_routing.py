@@ -166,7 +166,8 @@ class ToolRoutingTests(unittest.TestCase):
             messages = [{"role": "user", "content":
                          f'Goal: create a marker\nResults so far: none\n'
                          f'Do only this step now, using tools: Create {path} '
-                         'containing "violet comet 7419" using create_text_file\n'
+                         'containing the unique phrase "violet comet 7419" '
+                         'using create_text_file\n'
                          'If it cannot be done, start your reply with FAILED.'}]
             with patch.object(agent.local_state, "STATE_DB_PATH",
                               root / "state.sqlite3"):
@@ -181,7 +182,8 @@ class ToolRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             path = root / "marker.txt"
-            step = f'Create {path} containing "goal recovery 7419" using create_text_file'
+            step = (f'Create {path} containing the unique phrase '
+                    '"goal recovery 7419" using create_text_file')
             messages = [{"role": "system", "content": ""}]
             with patch.object(agent.local_state, "STATE_DB_PATH",
                               root / "state.sqlite3"):
