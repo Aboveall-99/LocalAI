@@ -636,7 +636,45 @@ def copy_file(source, destination):
     return {"success": True, "destination": str(dst)}
 
 
+def move_matching(source, destination):
+    """Move every file matching a pattern such as Desktop\\*.txt."""
+    pattern = resolve_path_parent(source)
+    files = sorted(p for p in pattern.parent.glob(pattern.name) if p.is_file())
+    if not files:
+        return {"error": f"No files match: {pattern}"}
+    folder = resolve_path(destination)
+    print("\n  Files to move into " + str(folder))
+    for item in files:
+        print(f"    {item}")
+    if input(f"  Move these {len(files)} file(s)? [y/N]: ").strip().lower() \
+            not in ("y", "yes"):
+        return DECLINED
+    folder.mkdir(parents=True, exist_ok=True)
+    moved, skipped = [], []
+    for item in files:
+        if (folder / item.name).exists():
+            skipped.append(item.name)
+        else:
+            shutil.move(str(item), str(folder / item.name))
+            moved.append(item.name)
+    result = {"moved": moved, "skipped_already_there": skipped}
+    if skipped:
+        result["error"] = "Some files were not moved."
+    return result
+
+
+def resolve_path_parent(source):
+    """Resolve the folder part of a pattern and keep the pattern itself."""
+    text = str(source).strip().strip('"')
+    cut = max(text.rfind("/"), text.rfind("\\"))
+    if cut < 0:
+        raise ValueError("Give the folder as well as the pattern.")
+    return resolve_path(text[:cut]) / text[cut + 1:]
+
+
 def move_file(source, destination):
+    if "*" in str(source):
+        return move_matching(source, destination)
     src = resolve_path(source)
     if not src.exists():
         return {"error": f"Source does not exist: {src}"}
@@ -969,7 +1007,7 @@ def run_command(command, shell="powershell", working_directory=""):
         return {"error": f"Not an existing folder: {folder}"}
 
     # Skip confirmation for safe commands when trusted mode is on
-    skip_confirm = TRUSTED_MODE and not WEB_TAINTED and is_safe_command(command)
+    skip_confirm = TRUSTED_MODE and not (WEB_TAINTED or IN_GOAL) and is_safe_command(command)
 
     if not skip_confirm:
         print(f"\n  {shell} command in {folder}:\n  {command}")
@@ -1737,12 +1775,15 @@ def open_url(url):
 
 def approved_after_web(name, arguments):
     """Ask before anything that could act on instructions from a web page."""
-    if not WEB_TAINTED or name in NO_EXTRA_APPROVAL:
+    if name == "move_file" and "*" in str(arguments.get("source", "")):
+        return True              # move_matching lists the files and asks
+    if not (WEB_TAINTED or IN_GOAL) or name in NO_EXTRA_APPROVAL:
         return True
     if name == "read_web_page" and arguments.get("url") in KNOWN_URLS:
         return True
-    print(f"\n  Web content was read earlier, so please check this action:")
-    print(f"  {name} {json.dumps(arguments, default=str)[:400]}")
+    why = "A goal is running" if IN_GOAL else "Web content was read earlier"
+    print(f"\n  {why}, so please check this action:")
+    print(f"  {name} {json.dumps(arguments, default=str)[:2000]}")
     return input("  Allow it? [y/N]: ").strip().lower() in ("y", "yes")
 
 
@@ -1845,6 +1886,119 @@ def voice_input():
     text = reply or heard
     # A transcript must not trigger slash commands; drop the final full stop.
     return text.lstrip("/ ").rstrip(" .!")
+
+
+# ============================================================
+# STAGE 10: ADVANCED AUTONOMY  (/goal)
+# Plan first, run after approval, ask before every change, stop on failure.
+# ============================================================
+
+IN_GOAL = False
+MAX_PLAN_STEPS = 8
+GOAL_TIME_LIMIT = 600      # seconds
+
+
+def plan_problem(goal, steps):
+    """Catch the two mistakes a small model makes most: lost patterns, extras."""
+    plan = " ".join(steps).lower()
+    for pattern in re.findall(r"\*\.\w+", goal.lower()):
+        if pattern not in plan:
+            return f"The plan left out {pattern}. Use that exact pattern in a step."
+    wants_files = re.search(r"\b(files?|dummy|write|notes?|put|add)\b", goal, re.IGNORECASE)
+    if not wants_files and re.search(r"\bcreate (a |an )?(new )?(text |image |dummy )?file",
+                                     plan):
+        return "The user did not ask for new files. Remove those steps."
+    return ""
+
+
+def make_plan(goal):
+    """Ask the model for a short list of steps. Nothing is run here."""
+    tools = ", ".join(sorted(FUNCTIONS))
+    ask = [
+        build_system_prompt(recent_user_text=goal),
+        {"role": "user", "content":
+         f"Plan this goal: {goal}\nTools available: {tools}\n"
+         f"Reply only with JSON: {{\"steps\": [\"...\"]}} using at most "
+         f"{MAX_PLAN_STEPS} short steps. Each step is a full sentence with the exact "
+         "folder and file names, never just a tool name. Keep everything inside "
+         "the folder the goal names. Create folders and files before moving them. "
+         "Do not plan steps the user did not ask for. Keep patterns such as *.txt "
+         "exactly, as one move step each."},
+    ]
+    for attempt in range(2):
+        with post({"model": MODEL, "messages": ask, "stream": False, "think": False,
+                   "format": "json", "keep_alive": KEEP_ALIVE,
+                   "options": OPTIONS}) as response:
+            reply = json.loads(response.read())["message"]["content"]
+        steps = json.loads(reply)["steps"]
+        steps = [str(step).strip() for step in steps if str(step).strip()]
+        if any(step.lower() in FUNCTIONS for step in steps):
+            problem = "Each step must be a full sentence with exact paths."
+        elif len(steps) > MAX_PLAN_STEPS:
+            problem = "The plan is too long."
+        else:
+            problem = plan_problem(goal, steps)
+        if not problem:
+            return steps
+        ask += [{"role": "assistant", "content": reply},
+                {"role": "user", "content": problem + " Reply with corrected JSON."}]
+    raise ValueError(f"{problem} Try /goal again with simpler wording.")
+
+
+def run_goal(goal, messages):
+    global IN_GOAL
+    print("\n  Planning...")
+    try:
+        steps = make_plan(goal)
+    except KeyboardInterrupt:
+        print("  Cancelled.")
+        return
+    except Exception as error:
+        print(f"  Could not make a plan: {error}")
+        return
+    if not steps:
+        print("  No steps were produced. Describe the goal in more detail.")
+        return
+
+    print(f"\n  Plan for: {goal}")
+    for number, step in enumerate(steps, 1):
+        print(f"   {number}. {step}")
+    if input("\n  Run this plan? [y/N]: ").strip().lower() not in ("y", "yes"):
+        print("  Plan cancelled. Nothing was changed.")
+        return
+
+    IN_GOAL = True
+    done, started = [], time.monotonic()
+    try:
+        for number, step in enumerate(steps, 1):
+            if time.monotonic() - started > GOAL_TIME_LIMIT:
+                print("\n  Time limit reached.")
+                break
+            print(f"\n  === Step {number}/{len(steps)}: {step}")
+            messages.append({"role": "user", "content":
+                             f"Goal: {goal}\nResults so far: {' | '.join(done) or 'none'}\n"
+                             f"Do only this step now, using tools: {step}\n"
+                             "If it cannot be done, start your reply with FAILED."})
+            trim_history(messages)
+            start = len(messages)
+            process_message(messages)
+
+            new = messages[start:]
+            tools = [m["content"] for m in new if m["role"] == "tool"]
+            last = messages[-1]
+            answer = last.get("content", "").strip() if last["role"] == "assistant" else ""
+            declined = any(DECLINED["error"] in result for result in tools)
+            broken = any('"error":' in result for result in tools)
+            if declined or broken or not answer or answer.upper().startswith("FAILED"):
+                print(f"\n  Stopped at step {number}. Later steps were not run.")
+                break
+            done.append(f"step {number}: {answer[:300]}")
+        else:
+            print("\n  All steps ran. Check the results above.")
+    except KeyboardInterrupt:
+        print("\n  Goal stopped by you.")
+    finally:
+        IN_GOAL = False
 
 
 # ============================================================
@@ -2207,10 +2361,10 @@ def print_tools():
 def main():
     global TRUSTED_MODE, WEB_TAINTED
     print("=" * 55)
-    print("PARRYLEX v10 (Stage 9)")
+    print("PARRYLEX v11 (Stage 10)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
-    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /voice  /exit")
+    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /voice  /goal  /exit")
     print("          (Ctrl+C stops a reply)")
     print("=" * 55)
     if is_admin():
@@ -2238,6 +2392,13 @@ def main():
             continue
 
         low = text.lower().strip()
+        if low == "/goal" or low.startswith("/goal "):
+            goal = text[5:].strip()
+            if goal:
+                run_goal(goal, messages)
+            else:
+                print("Use: /goal describe what you want done")
+            continue
 
         # More forgiving slash commands
         if low in ("open start", "open start menu", "open the start menu"):
