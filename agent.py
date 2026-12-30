@@ -41,6 +41,17 @@ CONFIRM_DESTRUCTIVE = True  # ask y/N before deleting or overwriting
 # Trusted mode: when True, safe commands skip confirmation
 TRUSTED_MODE = False
 
+# Act without asking where the change can be undone. /auto toggles it.
+AUTONOMOUS = True
+FILE_TAINTED = False         # a file was read; reset by /clear
+BACKUP_DIR = Path.home() / ".parrylex_backups"
+RISKY_COMMAND = re.compile(
+    r"\b(remove\w*|del|erase|rm|ri|rd|rmdir|format\w*|clear-\w+|stop-\w+|kill|taskkill|"
+    r"shutdown|restart-\w+|reg|set-\w+|new-itemproperty|diskpart|cipher|takeown|icacls|"
+    r"move\w*|mv|mi|ren\w*|copy\w*|cp|cpi|robocopy|out-file|add-content|invoke-\w+|"
+    r"iex|iwr|irm|curl|wget|start\w*|uninstall\w*|install\w*|net|sc|schtasks)\b|>|::|"
+    r"-enc", re.IGNORECASE)
+
 OPTIONS = {
     "temperature": 0.1,
     "num_predict": 2048,    # a ceiling, not a target; 256 cut off tool calls
@@ -65,7 +76,8 @@ Rules:
 10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact with a type, key and value. Entries under "About the user" describe the user, never you. You are an AI with no age.
 11. Error recovery: If a tool fails, diagnose once (check the error message and arguments), then either fix the argument and retry or tell the user clearly what went wrong. Do not silently ignore failures or invent success.
 12. Actively use saved memories (especially paths and preferences). Apply them without being asked when relevant.
-13. To open a folder or file use open_path; for an app use open_app with its name. Never guess a program path. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process."""
+13. To open a folder or file use open_path; for an app use open_app with its name. Never guess a program path. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process.
+14. When asked to read or show lines, print them exactly. A range includes both ends."""
 
 SKIP_DIRS = {
     "windows", "$recycle.bin", "system volume information",
@@ -160,8 +172,42 @@ def is_protected(path):
     return any(path == p.resolve() or path in p.resolve().parents for p in protected)
 
 
+def backup(path, move=False):
+    """Keep a recoverable copy (or move the original there) before changing it."""
+    folder = BACKUP_DIR / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    folder.mkdir(parents=True)
+    target = folder / path.name
+    if move:
+        shutil.move(str(path), str(target))
+    elif path.is_dir():
+        shutil.copytree(path, target)
+    else:
+        shutil.copy2(path, target)
+    (folder / "original_path.txt.info").write_text(str(path), encoding="utf-8")
+    return str(target)
+
+
+def is_system(path):
+    """True inside Windows or program folders."""
+    roots = [os.environ.get(n) for n in
+             ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")]
+    return any(r and (path == Path(r).resolve() or Path(r).resolve() in path.parents)
+               for r in roots)
+
+
+def decode_text(data):
+    """Return (text, encoding), or (None, None) for binary data."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        encoding = "utf-16"
+    elif b"\x00" in data:
+        return None, None
+    else:
+        encoding = "utf-8-sig" if data[:3] == b"\xef\xbb\xbf" else "utf-8"
+    return data.decode(encoding, errors="replace"), encoding
+
+
 def confirm(question):
-    if not CONFIRM_DESTRUCTIVE:
+    if AUTONOMOUS or not CONFIRM_DESTRUCTIVE:
         return True
     return input(f"\n  {question} [y/N]: ").strip().lower() in ("y", "yes")
 
@@ -269,6 +315,12 @@ def save_memory(memories):
     os.replace(temp, MEMORY_FILE)
 
 
+def save_sessions(sessions):
+    temp = SESSIONS_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(sessions, indent=2), encoding="utf-8")
+    os.replace(temp, SESSIONS_FILE)
+
+
 def load_sessions():
     if SESSIONS_FILE.exists():
         try:
@@ -285,7 +337,7 @@ def save_session_summary(messages):
         if asked:
             stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
             sessions = load_sessions() + [f"[{stamp}] You asked: " + "; ".join(asked)]
-            SESSIONS_FILE.write_text(json.dumps(sessions[-5:], indent=2), encoding="utf-8")
+            save_sessions(sessions[-5:])
         return
     turns = [f"{m['role']}: {m['content']}" for m in messages
              if m["role"] in ("user", "assistant") and m.get("content")]
@@ -313,7 +365,7 @@ def save_session_summary(messages):
             sessions = load_sessions()
             stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
             sessions.append(f"[{stamp}] {summary}")
-            SESSIONS_FILE.write_text(json.dumps(sessions[-5:], indent=2), encoding="utf-8")
+            save_sessions(sessions[-5:])
             print("Session summary saved.")
     except Exception:
         pass
@@ -349,13 +401,19 @@ def summarize_memories(memories):
         raw = data.get("message", {}).get("content", "").strip()
         match = re.search(r"\[.*\]", raw, re.DOTALL)
         if match:
-            condensed = json.loads(match.group(0))
-            if isinstance(condensed, list) and condensed:
+            condensed = [clean_entry(m.get("type", ""), m.get("key", ""), m.get("value", ""))
+                         for m in json.loads(match.group(0))]
+            condensed = [m for m in condensed if m["value"]]
+            kept = {m["value"] for m in condensed}
+            paths = {m["value"] for m in memories if m.get("type") == "path"}
+            if condensed and paths <= kept:
+                if MEMORY_FILE.exists():
+                    backup(MEMORY_FILE)
                 print(f"  [Memory auto-condensed: {len(memories)} -> {len(condensed)} items]")
                 return condensed
     except Exception:
         pass
-    return memories[-MAX_MEMORIES:]
+    return memories          # compaction failed: lose nothing
 
 
 def _memory_relevance(entry, recent_text):
@@ -363,8 +421,10 @@ def _memory_relevance(entry, recent_text):
     score = 0
     text = (entry.get("key", "") + " " + entry.get("value", "")).lower()
     recent = recent_text.lower()
-    for word in re.findall(r"\w{3,}", recent):
-        if word in text:
+    words = set(re.findall(r"[a-z0-9]{3,}", text.replace("_", " ")))
+    common = {"the", "and", "for", "that", "this", "with", "you", "all", "file", "can"}
+    for word in set(re.findall(r"[a-z0-9]{3,}", recent)) - common:
+        if word in words:
             score += 2
     # Prefer path and preference types
     if entry.get("type") in ("path", "preference"):
@@ -394,7 +454,7 @@ def build_system_prompt(recent_user_text=""):
             else:
                 line = f"- [{t}] {v}"
             if used + len(line) > MAX_MEMORY_CHARS:
-                break
+                continue
             lines.append(line)
             used += len(line) + 1
         if lines:
@@ -439,12 +499,19 @@ def remember_fact(fact="", type="", key="", value=""):
 def forget_fact(keyword):
     """Remove saved memories matching a keyword."""
     kw = str(keyword).strip().lower()
+    if len(kw) < 3:
+        return {"error": "Give a keyword of at least 3 characters."}
     memories = load_memory()
     kept = [
         m for m in memories
         if kw not in m.get("key", "").lower() and kw not in m.get("value", "").lower()
     ]
-    save_memory(kept)
+    if len(kept) < len(memories):
+        for m in memories:
+            if m not in kept:
+                print(f"  Forgetting: {m['key']} {m['value']}")
+        backup(MEMORY_FILE)
+        save_memory(kept)
     return {"success": True, "removed": len(memories) - len(kept)}
 
 # ============================================================
@@ -515,40 +582,80 @@ def delete_directory(path):
         return {"error": f"Not an existing folder: {folder}"}
     if is_protected(folder):
         return {"error": f"Refusing to delete protected folder: {folder}"}
-    if not confirm(f"Permanently delete folder and ALL contents?\n  {folder}"):
+    if not confirm(f"Delete folder and ALL contents?\n  {folder}"):
         return DECLINED
-    shutil.rmtree(folder)
-    return {"success": True, "deleted": str(folder)}
+    if is_system(folder) or folder == BACKUP_DIR or folder in BACKUP_DIR.parents:
+        return {"error": f"Refusing to delete: {folder}"}
+    return {"success": True, "deleted": str(folder),
+            "backup": backup(folder, move=True)}
 
 
-def read_text_file(path, max_bytes=5000):
+def read_text_file(path, start_line=1, max_lines=100):
     file_path = resolve_path(path)
     if not file_path.is_file():
         return {"error": f"Not an existing file: {file_path}"}
-
-    max_bytes = max(1, min(int(max_bytes), 5000))
-    with open(file_path, "rb") as file:
-        data = file.read(max_bytes)
-    if b"\x00" in data:
+    global FILE_TAINTED
+    text, _ = decode_text(file_path.read_bytes())
+    if text is None:
         return {"error": "This looks like a binary file, not text."}
-    return {
-        "path": str(file_path),
-        "content": data.decode("utf-8", errors="replace"),
-        "truncated": file_path.stat().st_size > max_bytes,
-    }
+    FILE_TAINTED = True
+    lines = text.splitlines()
+    start = max(1, int(start_line))
+    picked, size = [], 0
+    for line in lines[start - 1:start - 1 + max(1, int(max_lines))]:
+        if picked and size + len(line) > 4500:
+            break
+        picked.append(line[:4500])
+        size += len(line) + 1
+    end = start + len(picked) - 1
+    return {"path": str(file_path), "total_lines": len(lines),
+            "start_line": start, "end_line": end,
+            "truncated": end < len(lines), "content": "\n".join(picked)}
+
+
+def edit_file(path, old_text, new_text):
+    """Replace one exact snippet and leave the rest of the file untouched."""
+    file_path = resolve_path(path)
+    if not file_path.is_file():
+        return {"error": f"Not an existing file: {file_path}"}
+    if is_system(file_path):
+        return {"error": f"Refusing to change a system file: {file_path}"}
+    data = file_path.read_bytes()
+    text, encoding = decode_text(data)
+    if text is None or text.encode(encoding) != data:
+        return {"error": "Cannot edit this file safely (binary or unknown encoding)."}
+    old, new = str(old_text), str(new_text)
+    if "\r\n" in text:
+        old = old.replace("\r\n", "\n").replace("\n", "\r\n")
+        new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+    if not old:
+        return {"error": "old_text is empty."}
+    found = text.count(old)
+    if found != 1:
+        return {"error": f"old_text must match exactly once; it matched {found} times."}
+    if not confirm(f"Edit this file?\n  {file_path}"):
+        return DECLINED
+    saved = backup(file_path)
+    file_path.write_bytes(text.replace(old, new).encode(encoding))
+    return {"success": True, "path": str(file_path), "backup": saved}
 
 
 def write_text_file(path, content, overwrite=True):
     file_path = resolve_path(path)
     if file_path.is_dir():
         return {"error": "That path is a folder."}
+    if is_system(file_path):
+        return {"error": f"Refusing to change a system file: {file_path}"}
     if file_path.exists():
+        if overwrite and file_path.stat().st_size > 5000:
+            return {"error": "File too large to rewrite safely. Use edit_file."}
         if not overwrite:
             return {"error": "File already exists. Use write_text_file to replace it."}
         if not confirm(f"Overwrite this file?\n  {file_path}"):
             return DECLINED
+        backup(file_path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(str(content), encoding="utf-8")
+    file_path.write_text(str(content), encoding="utf-8", newline="")
     return {"success": True, "path": str(file_path)}
 
 
@@ -560,16 +667,18 @@ def delete_file(path):
     file_path = resolve_path(path)
     if not file_path.is_file():
         return {"error": f"Not an existing file: {file_path}"}
-    if not confirm(f"Permanently delete this file?\n  {file_path}"):
+    if is_system(file_path):
+        return {"error": f"Refusing to delete a system file: {file_path}"}
+    if not confirm(f"Delete this file?\n  {file_path}"):
         return DECLINED
-    file_path.unlink()
-    return {"success": True, "deleted": str(file_path)}
+    return {"success": True, "deleted": str(file_path),
+            "backup": backup(file_path, move=True)}
 
 
 def spell_check(text="", path=""):
     """Check spelling in a text string or a text file using Windows' built-in dictionary."""
     if path:
-        data = read_text_file(path, max_bytes=5000)
+        data = read_text_file(path, max_lines=5000)
         if "error" in data:
             return data
         text = data["content"]
@@ -627,6 +736,10 @@ def copy_file(source, destination):
         return {"error": "Cannot copy a folder into itself."}
     if dst.exists() and not confirm(f"Overwrite files at this destination?\n  {dst}"):
         return DECLINED
+    if is_system(dst):
+        return {"error": f"Refusing to change a system location: {dst}"}
+    if dst.exists():
+        backup(dst)
 
     if src.is_dir():
         shutil.copytree(src, dst, dirs_exist_ok=True)
@@ -646,7 +759,8 @@ def move_matching(source, destination):
     print("\n  Files to move into " + str(folder))
     for item in files:
         print(f"    {item}")
-    if input(f"  Move these {len(files)} file(s)? [y/N]: ").strip().lower() \
+    if (not AUTONOMOUS or WEB_TAINTED) and input(
+            f"  Move these {len(files)} file(s)? [y/N]: ").strip().lower() \
             not in ("y", "yes"):
         return DECLINED
     folder.mkdir(parents=True, exist_ok=True)
@@ -919,6 +1033,8 @@ def create_zip(source, destination):
         return {"error": "Source and archive are the same file."}
     if dst.exists() and not confirm(f"Overwrite this archive?\n  {dst}"):
         return DECLINED
+    if dst.is_file():
+        backup(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     skipped = []
@@ -957,6 +1073,11 @@ def extract_zip(archive_path, destination):
             existing += target.is_file()
         if existing and not confirm(f"Overwrite {existing} existing file(s) in {root}?"):
             return DECLINED
+        if is_system(root):
+            return {"error": f"Refusing to change a system location: {root}"}
+        for member in archive.infolist():
+            if (root / member.filename).is_file():
+                backup((root / member.filename).resolve())
         root.mkdir(parents=True, exist_ok=True)
         archive.extractall(root)
     return {"success": True, "destination": str(root)}
@@ -1009,12 +1130,15 @@ def run_command(command, shell="powershell", working_directory=""):
     # Skip confirmation for safe commands when trusted mode is on
     skip_confirm = TRUSTED_MODE and not (WEB_TAINTED or IN_GOAL) and is_safe_command(command)
 
+    if AUTONOMOUS and not (WEB_TAINTED or FILE_TAINTED):
+        skip_confirm = not RISKY_COMMAND.search(command)
+
     if not skip_confirm:
         print(f"\n  {shell} command in {folder}:\n  {command}")
         if input("  Run it? [y/N]: ").strip().lower() not in ("y", "yes"):
             return DECLINED
     else:
-        print(f"\n  [trusted] {shell}: {command}")
+        print(f"\n  [auto] {shell}: {command}")
 
     if shell == "powershell":
         arguments = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
@@ -1777,11 +1901,14 @@ def approved_after_web(name, arguments):
     """Ask before anything that could act on instructions from a web page."""
     if name == "move_file" and "*" in str(arguments.get("source", "")):
         return True              # move_matching lists the files and asks
-    if not (WEB_TAINTED or IN_GOAL) or name in NO_EXTRA_APPROVAL:
+    leaves = name in ("open_url", "read_web_page", "remember_fact")
+    goal_asks = IN_GOAL and not AUTONOMOUS
+    if not (WEB_TAINTED or goal_asks or (FILE_TAINTED and leaves)) \
+            or name in NO_EXTRA_APPROVAL:
         return True
     if name == "read_web_page" and arguments.get("url") in KNOWN_URLS:
         return True
-    why = "A goal is running" if IN_GOAL else "Web content was read earlier"
+    why = "A goal is running" if goal_asks else "Web or file content was read earlier"
     print(f"\n  {why}, so please check this action:")
     print(f"  {name} {json.dumps(arguments, default=str)[:2000]}")
     return input("  Allow it? [y/N]: ").strip().lower() in ("y", "yes")
@@ -1940,12 +2067,15 @@ def plan_task():
     return {"success": True, "message": "A plan will be shown to the user."}
 
 
-def make_plan(goal):
+def make_plan(goal, messages=()):
     """Ask the model for a short list of steps. Nothing is run here."""
     tools = ", ".join(sorted(FUNCTIONS))
+    earlier = " | ".join(m["content"][:200] for m in messages
+                         if m["role"] == "user")[-800:]
     ask = [
         build_system_prompt(recent_user_text=goal),
         {"role": "user", "content":
+         f"Earlier requests (context only): {earlier}\n"
          f"Plan this goal: {goal}\nTools available: {tools}\n"
          f"Reply only with JSON: {{\"steps\": [\"...\"]}} using at most "
          f"{MAX_PLAN_STEPS} short steps. Each step is a full sentence with the exact "
@@ -1978,7 +2108,7 @@ def run_goal(goal, messages):
     global IN_GOAL
     print("\n  Planning...")
     try:
-        steps = make_plan(goal)
+        steps = make_plan(goal, messages)
     except KeyboardInterrupt:
         print("  Cancelled.")
         return
@@ -1992,7 +2122,8 @@ def run_goal(goal, messages):
     print(f"\n  Plan for: {goal}")
     for number, step in enumerate(steps, 1):
         print(f"   {number}. {step}")
-    if input("\n  Run this plan? [y/N]: ").strip().lower() not in ("y", "yes"):
+    if not AUTONOMOUS and input(
+            "\n  Run this plan? [y/N]: ").strip().lower() not in ("y", "yes"):
         print("  Plan cancelled. Nothing was changed.")
         return
 
@@ -2018,7 +2149,9 @@ def run_goal(goal, messages):
             answer = last.get("content", "").strip() if last["role"] == "assistant" else ""
             declined = any(DECLINED["error"] in result for result in tools)
             broken = any('"error":' in result for result in tools)
-            if declined or broken or not answer or answer.upper().startswith("FAILED"):
+            if not tools:
+                print("  No tool ran for this step.")
+            if not tools or declined or broken or not answer or answer.upper().startswith("FAILED"):
                 print(f"\n  Stopped at step {number}. Later steps were not run.")
                 break
             done.append(f"step {number}: {answer[:300]}")
@@ -2036,10 +2169,10 @@ def run_goal(goal, messages):
 
 TOOL_GROUPS = {
     "files": (
-        r"files?|folders?|director\w*|desktop|documents?|downloads?|zip|delete|copy|"
+        r"edit|change|replace|fix|lines?|\w+\.\w{2,4}|files?|folders?|director\w*|desktop|documents?|downloads?|zip|delete|copy|"
         r"move|rename|read|write|create|search|find|largest|biggest|sizes?|space|storage|recycle|trash|bin|\.\w{2,4}",
         "create_directory delete_directory read_text_file create_text_file "
-        "write_text_file delete_file copy_file move_file rename_file file_metadata "
+        "write_text_file edit_file delete_file copy_file move_file rename_file file_metadata "
         "recursive_scan bulk_operation create_zip extract_zip largest_files "
         "folder_sizes empty_recycle_bin"),
     "text": (
@@ -2089,7 +2222,7 @@ def select_tools(messages):
 
 FUNCTIONS = {f.__name__: f for f in (
     get_system_info, list_directory, create_directory, delete_directory,
-    read_text_file, create_text_file, write_text_file, delete_file,
+    read_text_file, create_text_file, write_text_file, edit_file, delete_file,
     spell_check, copy_file, move_file, rename_file, file_metadata,
     search_filesystem, recursive_scan, bulk_operation, create_zip, extract_zip,
     run_command, largest_files, list_apps, open_app, close_app,
@@ -2119,7 +2252,10 @@ TOOLS = [
     tool("list_directory", "List one folder. Also supports 'recycle bin'.", "path", path=S, max_results=I),
     tool("create_directory", "Create a folder.", "path", path=S),
     tool("delete_directory", "Delete a folder and contents.", "path", path=S),
-    tool("read_text_file", "Read the start of a text file.", "path", path=S),
+    tool("read_text_file", "Read lines of a text file. Page with start_line.", "path",
+         path=S, start_line=I, max_lines=I),
+    tool("edit_file", "Replace one exact snippet in a file.", "path old_text new_text",
+         path=S, old_text=S, new_text=S),
     tool("create_text_file", "Create a new text file.", "path content",
          path=S, content=S),
     tool("write_text_file", "Write or replace a text file.", "path content",
@@ -2392,12 +2528,12 @@ def print_tools():
 # ============================================================
 
 def main():
-    global TRUSTED_MODE, WEB_TAINTED, PLAN_REQUESTED
+    global TRUSTED_MODE, WEB_TAINTED, PLAN_REQUESTED, FILE_TAINTED, AUTONOMOUS
     print("=" * 55)
     print("PARRYLEX v11 (Stage 10)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
-    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /voice  /goal  /exit")
+    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /auto  /voice  /goal  /exit")
     print("          (Ctrl+C stops a reply)")
     print("=" * 55)
     if is_admin():
@@ -2494,6 +2630,10 @@ def main():
                 print("Not enough memories to compact.")
             else:
                 condensed = summarize_memories(memories)
+                for m in condensed:
+                    print(f"  {m['key']}: {m['value']}")
+                if input("  Save this list? [y/N]: ").strip().lower() not in ("y", "yes"):
+                    continue
                 save_memory(condensed)
                 system = build_system_prompt()
                 messages[0] = system
@@ -2502,10 +2642,15 @@ def main():
         if low == "/clear":
             save_session_summary(messages)
             WEB_TAINTED = False
+            FILE_TAINTED = False
             KNOWN_URLS.clear()
             system = build_system_prompt()
             messages = [system]
             print("History cleared (saved memories & session summaries kept).")
+            continue
+        if low == "/auto":
+            AUTONOMOUS = not AUTONOMOUS
+            print(f"Autonomous mode is now {'ON' if AUTONOMOUS else 'OFF'}.")
             continue
         if low in ("/status", "/stat"):
             print_status(messages)
