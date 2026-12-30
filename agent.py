@@ -1752,7 +1752,10 @@ def approved_after_web(name, arguments):
 # Confirmations are always typed, never spoken.
 # ============================================================
 
-WHISPER_MODEL = "base.en"     # try "small.en" if it mishears you (slower)
+WHISPER_MODEL = "small.en"    # "base.en" is faster but less accurate
+MICROPHONE = None             # a device number, or None for the Windows default
+VOICE_HINT = ("Commands for Parrylex: open start menu, open Notepad, RAM, "
+              "CPU, VRAM, folder, screenshot, volume, search the web.")
 MAX_RECORD_SECONDS = 30
 _whisper = None
 
@@ -1779,12 +1782,22 @@ def listen():
             chunks.append(data.copy())
 
     with sounddevice.InputStream(samplerate=16000, channels=1,
-                                 dtype="float32", callback=collect):
-        input("  Recording... press Enter to stop.")
+                                 dtype="float32", callback=collect,
+                                 device=MICROPHONE):
+        name = sounddevice.query_devices(MICROPHONE, "input")["name"]
+        input(f"  Recording from {name}... press Enter to stop.")
     if not chunks:
         return ""
     audio = numpy.concatenate(chunks)[:, 0]
-    segments, _ = model.transcribe(audio, language="en", vad_filter=True)
+    peak = float(numpy.abs(audio).max())
+    print(f"  Mic level: {round(peak * 100)}%")
+    if peak < 0.01:
+        print("  Almost silent. Check the microphone and its volume in Windows.")
+        return ""
+    audio = audio * min(0.9 / peak, 20.0)          # boost quiet speech
+    segments, _ = model.transcribe(
+        audio, language="en", vad_filter=True, beam_size=5,
+        initial_prompt=VOICE_HINT, condition_on_previous_text=False)
     return " ".join(part.text.strip() for part in segments).strip()
 
 
