@@ -22,9 +22,14 @@ Parrylex is a tool-calling AI agent that runs its language model **on your own P
 | ⚙️ System | Volume, brightness, lock, sleep and shutdown |
 | 🖱️ Desktop | Inspect accessible controls, invoke them directly, or use keyboard/mouse fallback |
 | 🌐 Web | Search, read pages and open links |
+| 🌐 Browser | Navigate and inspect pages in an isolated Playwright Chromium session |
+| 🔎 File index | Search local text from Desktop, Documents and Downloads |
+| 🖼️ OCR | Fall back to screen text when UI Automation finds no controls |
 | 🧠 Memory | Saved facts, preferences, paths and session summaries |
 | 🎙️ Voice | Push-to-talk input and spoken replies |
-| 🎯 Goals | Plan a multi-step task, approve it, then run it |
+| 🎯 Goals | Plan multi-step tasks, checkpoint progress and resume interrupted goals |
+| ↩️ Undo | Reverse supported file changes when their targets have not changed |
+| 🧪 CLI | Run one-shot prompts, goals, indexing, status and routing evaluations |
 
 ## 🏗️ How it works
 
@@ -60,8 +65,15 @@ cd LocalAI
 python -m venv agent-env
 .\agent-env\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+python -m playwright install chromium
 ollama pull qwen3:8b
 ```
+
+Playwright uses a new isolated browser context; it does not reuse cookies or the
+profile from your regular browser. Browser navigation blocks local/private
+network destinations. Browser interactions require confirmation. If Tesseract OCR is
+installed and on `PATH`, the `ocr_screen` tool and control-inspection fallback
+become available; Tesseract is optional.
 
 The code is set to a custom model, `qwen3-8b-tuned`. Unless you have that model, edit `agent.py`:
 
@@ -74,6 +86,33 @@ Then run it:
 ```powershell
 python agent.py
 ```
+
+The interactive mode remains the default. For one-shot use, run:
+
+```powershell
+python agent.py ask "What is using the most RAM?"
+python agent.py goal "Create a folder named GoalTest on my Desktop"
+python agent.py resume
+python agent.py status
+python agent.py tools
+python agent.py index refresh
+python agent.py index search "meeting notes"
+python agent.py undo
+python agent.py eval
+```
+
+Indexing is local and limited by default to text files up to 1 MB, 20,000 files,
+and 120 seconds per refresh. Only Desktop, Documents and Downloads are scanned
+unless explicit roots are supplied with `index refresh <folder> ...`. The
+SQLite index is stored under `%LOCALAPPDATA%\Parrylex`; clear it with
+`python agent.py index clear`. Saved goals and undo records use the same local
+application-data directory.
+
+`eval` checks deterministic tool routing without calling the model. Use
+`python agent.py eval --model` to ask the local model for tool calls and compare
+them to the same cases; predicted calls are inspected but never executed. Add
+cases to `eval_cases.json` with `prompt`, `expected_tools`, and optional
+`excluded_tools` fields.
 
 ## 💬 Try these
 
@@ -91,6 +130,9 @@ inspect the controls in Visual Studio Code
 |---|---|
 | `/voice` | Toggle voice mode, then press Enter on an empty line to talk |
 | `/goal <task>` | Plan and run a multi-step task |
+| `/goal resume` | Resume the latest paused or interrupted goal |
+| `/goals` | List recent saved goals |
+| `/undo` | Undo the latest supported file operation |
 | `/memory` | List saved memories |
 | `/edit <n> <value>` / `/delete <n>` | Change or remove a memory |
 | `/compact` | Condense saved memories |
@@ -106,6 +148,9 @@ inspect the controls in Visual Studio Code
 
 - After web content is read, and during goals, changes need approval.
 - Web pages on local and private network addresses are blocked.
+- Undo covers supported file changes only; it will refuse to overwrite a target
+  that changed afterward. It cannot reverse shell commands, app actions, or
+  emptying the Recycle Bin.
 - Move the mouse to the top-left corner to stop desktop automation.
 - The language model and speech recognition run locally. Web searches and page requests go online, and models download on first use.
 - Memory is saved **unencrypted** in your user folder. Don't store passwords.
@@ -113,7 +158,7 @@ inspect the controls in Visual Studio Code
 ## 🗺️ Roadmap
 
 - [x] All 10 build stages, from file tools to supervised goals
-- [ ] Automated tests in the repository
+- [x] Automated tests for routing, persistence, indexing and undo
 - [ ] Split `agent.py` into modules
 - [ ] Settings file instead of editing code
 

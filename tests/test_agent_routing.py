@@ -159,6 +159,24 @@ class ToolRoutingTests(unittest.TestCase):
             str(Path("Desktop") / "Parrylex-Test-Run2" / "sample.png"),
         )
 
+    def test_empty_text_file_response_creates_explicit_file_request(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "marker.txt"
+            messages = [{"role": "user", "content":
+                         f'Goal: create a marker\nResults so far: none\n'
+                         f'Do only this step now, using tools: Create {path} '
+                         'containing "violet comet 7419" using create_text_file\n'
+                         'If it cannot be done, start your reply with FAILED.'}]
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent, "WEB_TAINTED", False):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        handled = agent.recover_empty_request(messages)
+
+            self.assertTrue(handled)
+            self.assertEqual(path.read_text(encoding="utf-8"), "violet comet 7419")
+
     def test_json_text_tool_call_is_suppressed_and_recovered(self):
         raw_call = json.dumps({
             "name": "remember_fact",
@@ -224,29 +242,260 @@ class ToolRoutingTests(unittest.TestCase):
         messages = [{"role": "system", "content": ""}]
         calls = 0
 
-        def fake_process(current_messages):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                current_messages.append({
-                    "role": "assistant",
-                    "content": "The file already contains the requested text.",
-                })
-            else:
-                current_messages.extend([
-                    {"role": "tool", "content": '{"content":"verified"}'},
-                    {"role": "assistant", "content": "The file contents are verified."},
-                ])
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "state.sqlite3"
 
-        output = io.StringIO()
-        with patch.object(agent, "make_plan", return_value=["Verify the file contents"]):
-            with patch.object(agent, "process_message", side_effect=fake_process):
-                with patch.object(agent, "AUTONOMOUS", True):
-                    with contextlib.redirect_stdout(output):
-                        agent.run_goal("Verify the file contents", messages)
+            def fake_process(current_messages):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    current_messages.append({
+                        "role": "assistant",
+                        "content": "The file already contains the requested text.",
+                    })
+                else:
+                    current_messages.extend([
+                        {"role": "tool", "content": '{"content":"verified"}'},
+                        {"role": "assistant",
+                         "content": "The file contents are verified."},
+                    ])
+
+            output = io.StringIO()
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                with patch.object(agent, "make_plan",
+                                  return_value=["Verify the file contents"]):
+                    with patch.object(agent, "process_message",
+                                      side_effect=fake_process):
+                        with patch.object(agent, "AUTONOMOUS", True):
+                            with contextlib.redirect_stdout(output):
+                                agent.run_goal("Verify the file contents", messages)
 
         self.assertEqual(calls, 2)
         self.assertIn("All steps ran", output.getvalue())
+
+    def test_paused_goal_resumes_at_incomplete_step(self):
+        messages = [{"role": "system", "content": ""}]
+        calls = 0
+        steps = ["Create the folder", "Create the file"]
+
+        def fake_process(current_messages):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                current_messages.extend([
+                    {"role": "assistant", "content": "FAILED: tool unavailable"},
+                ])
+            else:
+                current_messages.extend([
+                    {"role": "tool", "content": '{"success":true}'},
+                    {"role": "assistant", "content": "Step completed."},
+                ])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "state.sqlite3"
+            output = io.StringIO()
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                with patch.object(agent, "make_plan", return_value=steps):
+                    with patch.object(agent, "process_message", side_effect=fake_process):
+                        with patch.object(agent, "AUTONOMOUS", True):
+                            with contextlib.redirect_stdout(output):
+                                agent.run_goal("Set up the test", messages)
+                                saved = agent.local_state.get_latest_resumable_goal()
+                                agent.run_goal(saved["goal"], messages, saved)
+                final = agent.local_state.get_goal(saved["id"])
+
+        self.assertEqual(calls, 3)
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["next_step"], 2)
+        self.assertIn("Resuming", output.getvalue())
+
+    def test_undo_reverts_created_files_and_preserves_later_edits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = root / "state.sqlite3"
+            backups = root / "backups"
+            new_file = root / "created.txt"
+            changed_file = root / "changed.txt"
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                with patch.object(agent, "BACKUP_DIR", backups):
+                    self.assertTrue(agent.write_text_file(new_file, "original")["success"])
+                    reverted = agent.undo_file_operation()
+                    self.assertTrue(reverted["success"])
+                    self.assertFalse(new_file.exists())
+
+                    self.assertTrue(agent.write_text_file(changed_file, "agent value")["success"])
+                    changed_file.write_text("user edit", encoding="utf-8")
+                    blocked = agent.undo_file_operation()
+                    self.assertIn("changed since the operation", blocked["error"])
+                    self.assertEqual(changed_file.read_text(encoding="utf-8"), "user edit")
+
+
+    def test_undo_restores_overwritten_file_from_backup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "notes.txt"
+            path.write_text("before", encoding="utf-8")
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent, "BACKUP_DIR", root / "backups"):
+                    result = agent.write_text_file(path, "after")
+                    undone = agent.undo_file_operation()
+
+            self.assertTrue(result["success"])
+            self.assertTrue(undone["success"])
+            self.assertEqual(path.read_text(encoding="utf-8"), "before")
+
+    def test_undo_reverses_move_and_delete(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.txt"
+            destination = root / "destination"
+            destination.mkdir()
+            moved = destination / "source.txt"
+            source.write_text("keep this", encoding="utf-8")
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent, "BACKUP_DIR", root / "backups"):
+                    move_result = agent.move_file(source, destination)
+                    move_undo = agent.undo_file_operation()
+                    delete_result = agent.delete_file(source)
+                    delete_undo = agent.undo_file_operation()
+
+            self.assertTrue(move_result["success"])
+            self.assertTrue(move_undo["success"])
+            self.assertTrue(delete_result["success"])
+            self.assertTrue(delete_undo["success"])
+            self.assertTrue(source.is_file())
+            self.assertEqual(source.read_text(encoding="utf-8"), "keep this")
+            self.assertFalse(moved.exists())
+
+    def test_browser_inspection_requires_an_open_session(self):
+        with patch.dict(agent.BROWSER_SESSION, {}, clear=True):
+            result = agent.browser_inspect()
+
+        self.assertIn("No Playwright page is open", result["error"])
+
+    def test_browser_reopens_a_closed_session(self):
+        class FakePage:
+            def __init__(self, closed=False):
+                self.closed = closed
+                self.url = "about:blank"
+
+            def is_closed(self):
+                return self.closed
+
+            def route(self, *_):
+                pass
+
+            def goto(self, url, **_):
+                self.url = url
+                self.closed = False
+
+            def locator(self, _):
+                return self
+
+            def inner_text(self, **_):
+                return "Reopened page"
+
+            def title(self):
+                return "Test page"
+
+        class FakeBrowser:
+            def is_connected(self):
+                return True
+
+            def close(self):
+                pass
+
+        class FakeContext:
+            def new_page(self):
+                return FakePage()
+
+            def close(self):
+                pass
+
+        class FakePlaywright:
+            def stop(self):
+                pass
+
+        fresh = {}
+
+        def start_session():
+            fresh.update(browser=FakeBrowser(), context=FakeContext(),
+                         page=FakePage(), playwright=FakePlaywright())
+            agent.BROWSER_SESSION.update(fresh)
+            return None
+
+        stale = {
+            "browser": FakeBrowser(), "context": FakeContext(),
+            "page": FakePage(closed=True), "playwright": FakePlaywright(),
+        }
+        with patch.dict(agent.BROWSER_SESSION, stale, clear=True):
+            with patch.object(agent, "_start_browser_session",
+                              side_effect=start_session):
+                with patch.object(agent, "check_public_url"):
+                    result = agent.browser_open("https://example.com")
+                    opened_page = agent.BROWSER_SESSION["page"]
+
+        self.assertEqual(result["text"], "Reopened page")
+        self.assertIs(opened_page, fresh["page"])
+
+    def test_browser_rejects_loopback_urls(self):
+        with self.assertRaisesRegex(ValueError, "private network"):
+            agent.check_public_url("http://127.0.0.1")
+
+    def test_control_inspection_falls_back_to_optional_ocr_when_empty(self):
+        with patch.object(agent, "powershell_json", return_value=[{
+                "window": "Notepad", "controls": [], "total": 0}]):
+            with patch.object(agent, "ocr_screen", return_value={
+                    "text": "Untitled - Notepad"}):
+                result = agent.inspect_controls("Notepad")
+
+        self.assertEqual(result["screen_text"], "Untitled - Notepad")
+        self.assertIn("approximate OCR", result["warning"])
+
+    def test_ocr_reports_missing_optional_tesseract(self):
+        with patch.object(agent.shutil, "which", return_value=None):
+            with patch.object(Path, "is_file", return_value=False):
+                result = agent.ocr_screen()
+
+        self.assertIn("Tesseract OCR is optional", result["error"])
+
+    def test_eval_harness_checks_routing_without_executing_tools(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = agent.run_evaluations(
+                Path(agent.__file__).with_name("eval_cases.json")
+            )
+
+        self.assertEqual(status, 0, output.getvalue())
+        self.assertIn("10/10 routing cases passed", output.getvalue())
+
+    def test_model_eval_inspects_calls_without_executing_them(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cases = Path(temporary) / "cases.json"
+            cases.write_text(json.dumps([{
+                "prompt": "Inspect controls in Notepad",
+                "expected_tools": ["inspect_controls"],
+            }]), encoding="utf-8")
+            reply = {"tool_calls": [{
+                "function": {"name": "inspect_controls", "arguments": {}},
+            }]}
+            output = io.StringIO()
+            with patch.object(agent, "warm_up"):
+                with patch.object(agent, "ask_qwen", return_value=reply):
+                    with patch.object(agent, "execute_tool") as execute:
+                        with contextlib.redirect_stdout(output):
+                            status = agent.run_evaluations(cases, use_model=True)
+
+        self.assertEqual(status, 0, output.getvalue())
+        execute.assert_not_called()
+
+    def test_argparse_cli_supports_single_prompt(self):
+        parsed = agent.build_cli_parser().parse_args(["ask", "hello", "there"])
+
+        self.assertEqual(parsed.command, "ask")
+        self.assertEqual(parsed.prompt, ["hello", "there"])
 
 
 if __name__ == "__main__":

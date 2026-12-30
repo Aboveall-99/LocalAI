@@ -1,0 +1,48 @@
+[
+  {
+    "prompt": "Show my CPU, RAM, and GPU usage",
+    "expected_tools": ["system_usage", "gpu_usage"],
+    "excluded_tools": ["set_volume"]
+  },
+  {
+    "prompt": "Inspect the visible controls in Visual Studio Code",
+    "expected_tools": ["inspect_controls"],
+    "excluded_tools": ["act_on_control"]
+  },
+  {
+    "prompt": "Create a valid PNG placeholder named sample.png on my Desktop",
+    "expected_tools": ["create_placeholder_png"]
+  },
+  {
+    "prompt": "Open a browser and navigate to https://example.com",
+    "expected_tools": ["browser_open"]
+  },
+  {
+    "prompt": "Read the page currently open in my browser",
+    "expected_tools": ["browser_inspect"]
+  },
+  {
+    "prompt": "Use OCR to read the current screen",
+    "expected_tools": ["ocr_screen"]
+  },
+  {
+    "prompt": "Index Desktop and Documents for local search",
+    "expected_tools": ["index_known_folders"],
+    "excluded_tools": ["search_filesystem", "list_directory"]
+  },
+  {
+    "prompt": "Search my indexed files for TODO",
+    "expected_tools": ["search_indexed_files"],
+    "excluded_tools": ["search_filesystem", "index_known_folders"]
+  },
+  {
+    "prompt": "Undo the last file operation",
+    "expected_tools": ["undo_file_operation"],
+    "excluded_tools": ["delete_file", "copy_file", "move_file"]
+  },
+  {
+    "prompt": "Search the web for the current Python release",
+    "expected_tools": ["web_search"],
+    "excluded_tools": ["search_filesystem"]
+  }
+]

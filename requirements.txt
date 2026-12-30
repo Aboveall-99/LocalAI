@@ -10,3 +10,6 @@ ddgs==9.16.3
 # Voice mode
 faster-whisper
 sounddevice
+
+# Isolated browser automation (install Chromium separately; see README).
+playwright>=1.50
