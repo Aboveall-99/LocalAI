@@ -73,10 +73,10 @@ Rules:
    Commands must not wait for keyboard input.
 8. Call a tool immediately. Never end a reply by saying you will check.
 9. Keep replies short. Say when results were cut off.
-10. When the user shares a preference, frequent folder path, or asks you to remember something, call remember_fact with a type, key and value. Entries under "About the user" describe the user, never you. You are an AI with no age.
-11. Error recovery: If a tool fails, diagnose once (check the error message and arguments), then either fix the argument and retry or tell the user clearly what went wrong. Do not silently ignore failures or invent success.
-12. Actively use saved memories (especially paths and preferences). Apply them without being asked when relevant.
-13. To open a folder or file use open_path; for an app use open_app with its name. Never guess a program path. If X is a .exe sitting on the Desktop or a known path, launch it directly instead of using run_command with Start-Process.
+10. Save memories only for user-stated facts, explicit remember requests, or stable preferences/frequently used paths. Never save an inferred path or label a folder as an executable. Entries under "About the user" describe the user, never you. You are an AI with no age.
+11. Error recovery: If a tool fails, inspect its error and arguments. Correct the arguments and retry at most once; never repeat the same failed tool call. If the location or required argument is unknown, ask the user instead of guessing.
+12. Treat saved paths as unverified hints. Before using one, verify that it exists and is the requested kind of item (file, folder, or executable).
+13. For known user folders, use the Desktop/Documents/Downloads alias; never construct a profile path from a person's name. Before opening, extracting, or editing an existing named file, list or search its containing folder and confirm the exact name. For a new file, use the exact destination the user requested. To launch an app, use open_app; do not substitute opening a similarly named folder. If no Start menu app matches, search for the actual executable instead of inventing an install path. A successful open_path call on a folder does not mean an app launched. A launch request is not confirmation that the app is running; verify with list_apps before claiming it is.
 14. When asked to read or show lines, print them exactly. A range includes both ends."""
 
 SKIP_DIRS = {
@@ -114,12 +114,54 @@ SAFE_COMMAND_PATTERNS = [
 # PATHS
 # ============================================================
 
-def get_desktop_path():
-    """Real Desktop folder, including OneDrive redirection."""
+def get_known_folder_path(csidl, name):
+    """Return a Windows known folder, including redirected locations."""
     buffer = ctypes.create_unicode_buffer(260)
-    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buffer) != 0:
-        raise OSError("Could not locate the Desktop folder.")
+    if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buffer) != 0:
+        raise OSError(f"Could not locate the {name} folder.")
     return Path(buffer.value)
+
+
+def get_desktop_path():
+    return get_known_folder_path(0x10, "Desktop")
+
+
+def get_documents_path():
+    return get_known_folder_path(0x05, "Documents")
+
+
+def get_downloads_path():
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    folder_id = GUID(
+        0x374DE290, 0x123F, 0x4565,
+        (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B),
+    )
+    path = ctypes.c_wchar_p()
+    shell32 = ctypes.windll.shell32
+    shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(GUID), ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    result = shell32.SHGetKnownFolderPath(
+        ctypes.byref(folder_id), 0, None, ctypes.byref(path)
+    )
+    if result != 0:
+        raise OSError("Could not locate the Downloads folder.")
+    try:
+        return Path(path.value)
+    finally:
+        ole32 = ctypes.windll.ole32
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+        ole32.CoTaskMemFree(ctypes.cast(path, ctypes.c_void_p))
 
 
 def resolve_path(path):
@@ -147,14 +189,11 @@ def resolve_path(path):
         head = head.removeprefix(prefix)
 
     if head in ("desktop", "documents", "downloads"):
-        desktop = get_desktop_path()
-        if head == "desktop":
-            base = desktop
-        else:
-            base = Path.home() / head.capitalize()
-            # OneDrive often moves Documents next to the Desktop.
-            if head == "documents" and (desktop.parent / "Documents").exists():
-                base = desktop.parent / "Documents"
+        base = {
+            "desktop": get_desktop_path,
+            "documents": get_documents_path,
+            "downloads": get_downloads_path,
+        }[head]()
         return base.joinpath(*parts[1:]).resolve()
 
     return Path(text).resolve()
@@ -527,6 +566,8 @@ def get_system_info():
         "python_version": platform.python_version(),
         "user_profile": str(Path.home()),
         "desktop": str(get_desktop_path()),
+        "documents": str(get_documents_path()),
+        "downloads": str(get_downloads_path()),
         "disk_total_GB": round(disk.total / 1024 ** 3, 2),
         "disk_free_GB": round(disk.free / 1024 ** 3, 2),
         "trusted_mode": TRUSTED_MODE,
@@ -1061,7 +1102,11 @@ def create_zip(source, destination):
 def extract_zip(archive_path, destination):
     source = resolve_path(archive_path)
     root = resolve_path(destination)
-    if not source.is_file() or not zipfile.is_zipfile(source):
+    if not source.exists():
+        return {"error": f"ZIP file does not exist: {source}"}
+    if not source.is_file():
+        return {"error": f"ZIP path is not a file: {source}"}
+    if not zipfile.is_zipfile(source):
         return {"error": f"Not a valid ZIP archive: {source}"}
 
     with zipfile.ZipFile(source) as archive:
@@ -1240,7 +1285,7 @@ def open_app(name):
     matches = ([a for a in apps if a["Name"].lower() == wanted]
                or [a for a in apps if wanted in a["Name"].lower()])
     if not matches:
-        return {"error": f"No Start menu app matches '{name}'."}
+        return {"error": f"No Start menu app matches '{name}'. Search for its actual executable; do not guess an install path."}
     if len({a["Name"] for a in matches}) > 1:
         return {"error": "Several apps match. Ask the user which one.",
                 "matches": [a["Name"] for a in matches[:10]]}
@@ -1635,16 +1680,18 @@ def open_path(path):
     """Open a folder or file the way double-clicking it would."""
     target = resolve_path(path)
     if not target.exists():
-        if target.suffix.lower() in (".exe", ".lnk"):
-            name = re.split(r"[\\/]", str(path))[-1].rsplit(".", 1)[0]
-            return open_app(name)
         return {"error": f"Path does not exist: {target}"}
     if target.is_file() and target.suffix.lower() in RUNS_CODE:
         if input(f"\n  Run this program or script?\n  {target}\n  [y/N]: ") \
                 .strip().lower() not in ("y", "yes"):
             return DECLINED
     os.startfile(target)
-    return {"success": True, "opened": str(target)}
+    return {
+        "success": True,
+        "opened": str(target),
+        "kind": "folder" if target.is_dir() else "file",
+        "launch_requested": target.is_file() and target.suffix.lower() in RUNS_CODE,
+    }
 
 
 def folder_sizes(path):
@@ -2249,14 +2296,15 @@ def tool(tool_name, description, required="", **properties):
 
 TOOLS = [
     tool("get_system_info", "Windows, user and disk information."),
-    tool("list_directory", "List one folder. Also supports 'recycle bin'.", "path", path=S, max_results=I),
+    tool("list_directory", "List one folder. Supports Desktop, Documents, Downloads and 'recycle bin' aliases.", "path", path=S, max_results=I),
     tool("create_directory", "Create a folder.", "path", path=S),
     tool("delete_directory", "Delete a folder and contents.", "path", path=S),
     tool("read_text_file", "Read lines of a text file. Page with start_line.", "path",
          path=S, start_line=I, max_lines=I),
     tool("edit_file", "Replace one exact snippet in a file.", "path old_text new_text",
          path=S, old_text=S, new_text=S),
-    tool("create_text_file", "Create a new text file.", "path content",
+    tool("create_text_file", "Create a new text file. Both exact destination path and content are required.",
+         "path content",
          path=S, content=S),
     tool("write_text_file", "Write or replace a text file.", "path content",
          path=S, content=S),
@@ -2277,7 +2325,8 @@ TOOLS = [
          min_size_bytes=I, max_size_bytes=I),
     tool("list_apps", "List open apps, or installed apps if running_only is false.",
          running_only={"type": "boolean"}, name=S),
-    tool("open_app", "Open an installed application by name. Prefer this for 'open X'.", "name", name=S),
+    tool("open_app", "Launch a Start menu app by its displayed name. If no match, search for its executable; never guess its path.",
+         "name", name=S),
     tool("close_app", "Close an open application window.", "name", name=S),
     tool("system_usage", "Current CPU, RAM and disk use."),
     tool("top_processes", "Programs using the most memory or CPU. by: memory or cpu.",
@@ -2304,7 +2353,7 @@ TOOLS = [
          window=S, direction=S, amount=I),
     tool("mouse_position", "Read where the user is pointing."),
     tool("take_screenshot", "Save a screenshot to the Desktop."),
-    tool("open_path", "Open a folder or file by its path, e.g. C:\\games.",
+    tool("open_path", "Open an existing file or folder by exact path. Missing paths are not treated as app names.",
          "path", path=S),
     tool("folder_sizes", "Disk size of each subfolder. Use for folder sizes or storage.",
          "path", path=S),
@@ -2323,14 +2372,14 @@ TOOLS = [
          operation=S, paths=A, destination=S),
     tool("create_zip", "Zip a file or folder.", "source destination",
          source=S, destination=S),
-    tool("extract_zip", "Extract a ZIP.", "archive_path destination",
+    tool("extract_zip", "Extract an existing valid ZIP archive.", "archive_path destination",
          archive_path=S, destination=S),
     tool("run_command", "Run a PowerShell or CMD command. shell: powershell or cmd.",
          "command", command=S, shell=S, working_directory=S),
     tool("remember_fact",
-         "Save or update a memory. type: user (facts about the user), assistant "
-         "(facts about you), preference, path or note. key: short label such as "
-         "name, age, address_as or games. Reuse a key to replace its value.",
+         "Save or update a user-stated fact or explicit remember request. Never save an inferred path. "
+         "type: user, assistant, preference, path or note. key: short label such as name, "
+         "address_as or games. Reuse a key to replace its value.",
          "type key value", type=S, key=S, value=S),
     tool("forget_fact", "ONLY call when the user explicitly asks to forget or delete a saved memory.",
          "keyword", keyword=S),
@@ -2344,6 +2393,20 @@ def execute_tool(name, arguments):
     if name not in FUNCTIONS:
         return {"error": f"Unknown tool: {name}"}
     try:
+        if not isinstance(arguments, dict):
+            return {"error": "Tool arguments must be a JSON object."}
+        definition = next(
+            (item["function"] for item in TOOLS
+             if item["function"]["name"] == name),
+            None,
+        )
+        if definition is None:
+            return {"error": f"Missing schema for tool: {name}"}
+        missing = [key for key in definition["parameters"]["required"]
+                   if key not in arguments]
+        if missing:
+            return {"error": "Missing required argument(s): "
+                    + ", ".join(missing)}
         func = FUNCTIONS[name]
         sig = inspect.signature(func)
         if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
@@ -2421,6 +2484,7 @@ def ask_qwen(messages):
 
 def process_message(messages):
     retried = nudged = False
+    failed_calls = set()
     for _ in range(MAX_TOOL_ROUNDS):
         if PLAN_REQUESTED:
             return
@@ -2463,12 +2527,34 @@ def process_message(messages):
             name = data.get("name")
             arguments = data.get("arguments") or {}
             print(f"\n  > {name} {json.dumps(arguments)[:200]}", flush=True)
+            invalid_json = False
             try:
                 if isinstance(arguments, str):
                     arguments = json.loads(arguments)
-                result = execute_tool(name, arguments)
             except json.JSONDecodeError:
+                invalid_json = True
+            signature = (name, json.dumps(arguments, sort_keys=True, default=str))
+            if signature in failed_calls:
+                result = {
+                    "error": "This exact tool call already failed. "
+                    "It was not repeated; correct the arguments or ask the user."
+                }
+                print("    failed: " + result["error"])
+                messages.append({"role": "tool", "tool_name": name,
+                                 "content": shorten(result)})
+                response = (
+                    "I stopped because the model repeated the same failed tool call. "
+                    "I need corrected arguments or a verified path to continue."
+                )
+                print("\nParrylex: " + response)
+                messages.append({"role": "assistant", "content": response})
+                return
+            if invalid_json:
                 result = {"error": "Arguments were not valid JSON."}
+            else:
+                result = execute_tool(name, arguments)
+            if "error" in result:
+                failed_calls.add(signature)
             print("    " + ("failed: " + str(result["error"])
                             if "error" in result else "done"))
             messages.append({"role": "tool", "tool_name": name,
