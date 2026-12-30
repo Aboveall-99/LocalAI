@@ -26,7 +26,7 @@ from pathlib import Path
 # CONFIGURATION
 # ============================================================
 
-MODEL = "qwen3:8b"
+MODEL = "qwen3-8b-tuned"
 API_URL = "http://localhost:11434/api/chat"
 KEEP_ALIVE = "30m"
 
@@ -44,7 +44,7 @@ TRUSTED_MODE = False
 OPTIONS = {
     "temperature": 0.1,
     "num_predict": 2048,    # a ceiling, not a target; 256 cut off tool calls
-    "num_ctx": 6144,        # check with `ollama ps`
+    "num_ctx": 8192,        # check with `ollama ps`
     "top_k": 20,
     "top_p": 0.8,
 }
@@ -303,7 +303,7 @@ def save_session_summary(messages):
         "stream": False,
         "think": False,
         "keep_alive": KEEP_ALIVE,
-        "options": {"temperature": 0.1, "num_ctx": 6144},
+        "options": {"temperature": 0.1, "num_ctx": OPTIONS["num_ctx"]},
     }
     try:
         with post(payload) as response:
@@ -341,7 +341,7 @@ def summarize_memories(memories):
         "stream": False,
         "think": False,
         "keep_alive": KEEP_ALIVE,
-        "options": {"temperature": 0.1, "num_ctx": 6144},
+        "options": {"temperature": 0.1, "num_ctx": OPTIONS["num_ctx"]},
     }
     try:
         with post(payload) as response:
@@ -1747,6 +1747,94 @@ def approved_after_web(name, arguments):
 
 
 # ============================================================
+# STAGE 9: VOICE (push-to-talk in, Windows speech out)
+# Speech recognition runs on the CPU so Qwen keeps the GPU.
+# Confirmations are always typed, never spoken.
+# ============================================================
+
+WHISPER_MODEL = "base.en"     # try "small.en" if it mishears you (slower)
+MAX_RECORD_SECONDS = 30
+_whisper = None
+
+
+def load_whisper():
+    global _whisper
+    if _whisper is None:
+        from faster_whisper import WhisperModel
+        print("  Loading speech model (the first time downloads it)...")
+        _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    return _whisper
+
+
+def listen():
+    """Record until Enter is pressed, then return the words."""
+    import numpy
+    import sounddevice
+
+    model = load_whisper()
+    chunks = []
+
+    def collect(data, frames, when, status):
+        if len(chunks) * frames < 16000 * MAX_RECORD_SECONDS:
+            chunks.append(data.copy())
+
+    with sounddevice.InputStream(samplerate=16000, channels=1,
+                                 dtype="float32", callback=collect):
+        input("  Recording... press Enter to stop.")
+    if not chunks:
+        return ""
+    audio = numpy.concatenate(chunks)[:, 0]
+    segments, _ = model.transcribe(audio, language="en", vad_filter=True)
+    return " ".join(part.text.strip() for part in segments).strip()
+
+
+def speak(text):
+    """Read a reply aloud with the voice built into Windows."""
+    text = re.sub(r"https?://\S+", "", str(text))
+    text = re.sub(r"[*_`#|>\[\]()]", "", text).strip()[:600]
+    if not text:
+        return
+    env = os.environ.copy()
+    env["PARRYLEX_SAY"] = text       # passed as data, never as script
+    try:
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "Add-Type -AssemblyName System.Speech; "
+             "(New-Object System.Speech.Synthesis.SpeechSynthesizer)"
+             ".Speak($env:PARRYLEX_SAY)"],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+    except KeyboardInterrupt:
+        print("  (speech stopped)")
+    except (OSError, subprocess.TimeoutExpired):
+        print("  (could not speak the reply)")
+
+
+def voice_input():
+    """One push-to-talk turn. Returns the accepted text, or ''."""
+    try:
+        heard = listen()
+    except ImportError:
+        print("Run: python -m pip install faster-whisper sounddevice")
+        return ""
+    except KeyboardInterrupt:
+        print("\n  Recording cancelled.")
+        return ""
+    except Exception as error:
+        print(f"Voice input failed: {error}")
+        return ""
+    if not heard:
+        print("  I did not catch anything.")
+        return ""
+    print(f"  You said: {heard}")
+    reply = input("  Enter to send, n to discard, or type a correction: ").strip()
+    if reply.lower() in ("n", "no"):
+        return ""
+    text = reply or heard
+    # A transcript must not trigger slash commands; drop the final full stop.
+    return text.lstrip("/ ").rstrip(" .!")
+
+
+# ============================================================
 # LOAD ONLY THE TOOLS A REQUEST NEEDS
 # ============================================================
 
@@ -2106,10 +2194,10 @@ def print_tools():
 def main():
     global TRUSTED_MODE, WEB_TAINTED
     print("=" * 55)
-    print("PARRYLEX v9 (Stage 8)")
+    print("PARRYLEX v10 (Stage 9)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
-    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /exit")
+    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /voice  /exit")
     print("          (Ctrl+C stops a reply)")
     print("=" * 55)
     if is_admin():
@@ -2119,12 +2207,20 @@ def main():
 
     system = build_system_prompt()
     messages = [system]
+    voice = False
 
     while True:
         try:
             text = input("\nYou: ").strip()
         except (KeyboardInterrupt, EOFError):
             break
+        if text.lower() == "/voice":
+            voice = not voice
+            print("Voice mode ON. Press Enter on an empty line to talk."
+                  if voice else "Voice mode OFF.")
+            continue
+        if not text and voice:
+            text = voice_input()
         if not text:
             continue
 
@@ -2224,6 +2320,9 @@ def main():
             system = build_system_prompt(recent_user_text=text)
             messages[0] = system
             process_message(messages)
+            last = messages[-1]
+            if voice and last["role"] == "assistant":
+                speak(last.get("content", ""))
             # Keep system prompt fresh after tools may have changed memory
             system = build_system_prompt(recent_user_text=text)
             messages[0] = system
