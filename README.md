@@ -17,10 +17,10 @@ Parrylex is a tool-calling AI agent that runs its language model **on your own P
 |---|---|
 | 📁 Files | Search, read, create, move, delete, ZIP and measure folder sizes |
 | 💻 Shell | Run PowerShell and CMD commands after confirmation |
-| 🚀 Apps | List, open and close applications |
+| 🚀 Apps | Discover Start-menu apps and shortcuts, then list, open and close applications |
 | 📊 Resources | Check CPU, RAM, disk and VRAM, and end processes |
 | ⚙️ System | Volume, brightness, lock, sleep and shutdown |
-| 🖱️ Desktop | Type, press keys, click, scroll and take screenshots |
+| 🖱️ Desktop | Inspect accessible controls, invoke them directly, or use keyboard/mouse fallback |
 | 🌐 Web | Search, read pages and open links |
 | 🧠 Memory | Saved facts, preferences, paths and session summaries |
 | 🎙️ Voice | Push-to-talk input and spoken replies |
@@ -42,10 +42,13 @@ flowchart LR
 
 **Engineering choices**
 
-- **Per-request tool selection** sends the model only relevant tools when your wording matches a group.
+- **Intent-based tool selection** sends a focused set of tools for the current request, with a small fallback set for uncommon requests.
+- **Direct file copying** avoids loading large files into the model context; text-writing tools reject common binary formats, and a valid transparent PNG placeholder is supported.
+- **Windows UI Automation** exposes named controls and actions; coordinate-based input remains a fallback for inaccessible apps.
+- **Cached app discovery** combines Start-menu apps and shortcuts to reduce repeated lookup time.
 - **Streaming responses** show text as it is generated.
 - **Context control** trims older history and tool output.
-- **Plan checks** reject some common planning mistakes before you see the plan.
+- **Plan checks** reject common mistakes, keep plans scoped to the current goal, and retry tool-less steps with a request for verification.
 
 ## ⚡ Quick start
 
@@ -78,6 +81,7 @@ python agent.py
 what is using the most RAM?
 what are the folder sizes in Documents?
 search the web for Panam Palmer
+inspect the controls in Visual Studio Code
 /goal In Desktop\GoalTest, create folders named Text and Images, then move *.txt into Text and *.png into Images
 ```
 
@@ -115,7 +119,7 @@ search the web for Panam Palmer
 
 ## ⚠️ Limitations
 
-Windows only. The model can be wrong or claim success too early, and it cannot see the screen, so clicks need positions you provide.
+Windows only. UI Automation depends on the target app exposing accessible controls; coordinate-based input and screenshots remain available when it does not.
 
 ## 👤 Author
 
