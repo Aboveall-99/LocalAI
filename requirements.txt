@@ -1,0 +1,12 @@
+# Python 3.11, Windows 10/11. Core file, app and system tools use the standard library.
+
+# Desktop automation
+pyautogui==0.9.54
+pillow==13.0.0
+
+# Web search
+ddgs==9.16.3
+
+# Voice mode
+faster-whisper
+sounddevice
