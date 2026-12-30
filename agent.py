@@ -1600,7 +1600,7 @@ NO_EXTRA_APPROVAL = {
     "search_filesystem", "recursive_scan", "largest_files", "folder_sizes",
     "list_apps", "system_usage", "top_processes", "gpu_usage",
     "process_details", "spell_check", "web_search", "mouse_position",
-    "run_command", "end_process", "close_app", "power_action", "type_text",
+    "plan_task", "run_command", "end_process", "close_app", "power_action", "type_text",
     "press_keys", "click_at", "scroll_window", "empty_recycle_bin",
 }
 
@@ -1911,6 +1911,35 @@ def plan_problem(goal, steps):
     return ""
 
 
+PLAN_REQUESTED = False       # set when the model asks for a plan
+
+CHANGE_WORDS = (r"create|make|move|copy|rename|delete|remove|zip|extract|"
+                r"organi[sz]e|sort|put|write")
+ACTION_WORDS = CHANGE_WORDS + r"|open|type|close|search|find|save|take|read"
+
+
+def needs_plan(text):
+    """True for requests that are clearly several actions in a row."""
+    low = text.lower().strip()
+    if low.startswith("/") or re.match(
+            r"(how|what|why|when|where|who|explain|should|is|are|does|did)\b", low):
+        return False
+    changes = re.findall(rf"\b(?:{CHANGE_WORDS})\b", low)
+    actions = re.findall(rf"\b(?:{ACTION_WORDS})\b", low)
+    joined = re.search(r"\b(and|then)\b|,", low)
+    return bool(joined and (len(changes) >= 2
+                            or (len(actions) >= 2 and re.search(r"\bthen\b", low))))
+
+
+def plan_task():
+    """Lets the model hand a multi-step request to the planner."""
+    global PLAN_REQUESTED
+    if IN_GOAL:
+        return {"success": True, "message": "A plan is already running."}
+    PLAN_REQUESTED = True
+    return {"success": True, "message": "A plan will be shown to the user."}
+
+
 def make_plan(goal):
     """Ask the model for a short list of steps. Nothing is run here."""
     tools = ", ".join(sorted(FUNCTIONS))
@@ -2039,7 +2068,7 @@ TOOL_GROUPS = {
 ALWAYS = {
     "run_command", "search_filesystem", "list_directory",
     "get_system_info", "remember_fact", "open_path",
-    "web_search", "read_web_page", "open_url",
+    "web_search", "read_web_page", "open_url", "plan_task",
 }
 
 
@@ -2068,7 +2097,7 @@ FUNCTIONS = {f.__name__: f for f in (
     gpu_usage, set_volume, set_brightness, power_action,
     remember_fact, forget_fact,
     open_path, folder_sizes, empty_recycle_bin,
-    web_search, read_web_page, open_url,
+    web_search, read_web_page, open_url, plan_task,
     type_text, press_keys, click_at, scroll_window, mouse_position, take_screenshot,
 )}
 
@@ -2148,6 +2177,8 @@ TOOLS = [
          "query", query=S),
     tool("read_web_page", "Read the text of a web page.", "url", url=S),
     tool("open_url", "Open a web address in the user's browser.", "url", url=S),
+    tool("plan_task",
+         "Call first, and alone, when the request needs several dependent actions."),
     tool("largest_files",
          "Find the biggest files. Leave roots empty for the whole computer.",
          count=I, roots=A),
@@ -2255,6 +2286,8 @@ def ask_qwen(messages):
 def process_message(messages):
     retried = nudged = False
     for _ in range(MAX_TOOL_ROUNDS):
+        if PLAN_REQUESTED:
+            return
         try:
             message = ask_qwen(messages)
         except urllib.error.HTTPError as error:
@@ -2359,7 +2392,7 @@ def print_tools():
 # ============================================================
 
 def main():
-    global TRUSTED_MODE, WEB_TAINTED
+    global TRUSTED_MODE, WEB_TAINTED, PLAN_REQUESTED
     print("=" * 55)
     print("PARRYLEX v11 (Stage 10)")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
@@ -2392,6 +2425,10 @@ def main():
             continue
 
         low = text.lower().strip()
+        if needs_plan(text):
+            print("\n  This takes several steps, so here is a plan first.")
+            run_goal(text, messages)
+            continue
         if low == "/goal" or low.startswith("/goal "):
             goal = text[5:].strip()
             if goal:
@@ -2493,7 +2530,11 @@ def main():
             # Rebuild system prompt with relevance to this user message
             system = build_system_prompt(recent_user_text=text)
             messages[0] = system
+            PLAN_REQUESTED = False
             process_message(messages)
+            if PLAN_REQUESTED:
+                PLAN_REQUESTED = False
+                run_goal(text, messages)     # your words, not the model's
             last = messages[-1]
             if voice and last["role"] == "assistant":
                 speak(last.get("content", ""))
