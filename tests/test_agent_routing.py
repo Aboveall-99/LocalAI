@@ -177,6 +177,26 @@ class ToolRoutingTests(unittest.TestCase):
             self.assertTrue(handled)
             self.assertEqual(path.read_text(encoding="utf-8"), "violet comet 7419")
 
+    def test_goal_completes_text_creation_after_empty_model_replies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "marker.txt"
+            step = f'Create {path} containing "goal recovery 7419" using create_text_file'
+            messages = [{"role": "system", "content": ""}]
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent, "make_plan", return_value=[step]):
+                    with patch.object(agent, "ask_qwen", return_value={
+                            "role": "assistant", "content": ""}):
+                        with patch.object(agent, "AUTONOMOUS", True):
+                            with patch.object(agent, "WEB_TAINTED", False):
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    agent.run_goal("Create the marker", messages)
+                saved = agent.local_state.list_goals()
+
+            self.assertEqual(path.read_text(encoding="utf-8"), "goal recovery 7419")
+            self.assertEqual(saved[0]["status"], "completed")
+
     def test_json_text_tool_call_is_suppressed_and_recovered(self):
         raw_call = json.dumps({
             "name": "remember_fact",
