@@ -1,6 +1,7 @@
 # Skills: scripts you confirmed as correct, saved for reuse.
 SKILL_DIR = Path.home() / "ParrylexSkills"
 SKILL_ATTEMPTS = 4          # the first try and three retries
+CHECK_ATTEMPTS = 3          # the first check and two retries
 
 
 def load_skills():
@@ -41,14 +42,15 @@ def use_skill(task):
     return result.get("exit_code") == 0
 
 
-def save_skill(task, script):
+def save_skill(task, script, verified=False):
     SKILL_DIR.mkdir(exist_ok=True)
     data = Path(script).read_bytes()
     name = Path(script).name
     (SKILL_DIR / name).write_bytes(data)
     skills = [s for s in load_skills() if skill_key(s["task"]) != skill_key(task)]
     skills.append({"task": task, "file": name,
-                   "sha256": hashlib.sha256(data).hexdigest()})
+                   "sha256": hashlib.sha256(data).hexdigest(),
+                   "verified": verified})
     temp = SKILL_DIR / "index.tmp"
     temp.write_text(json.dumps(skills, indent=2), encoding="utf-8")
     os.replace(temp, SKILL_DIR / "index.json")
@@ -56,7 +58,8 @@ def save_skill(task, script):
 
 def write_script(task, problems):
     prompt = ("Write one short Python 3 script for this task. Use the standard library "
-              "only, never ask for input, and print the answer. Reply with code only.\n"
+              "only, never ask for input, and print only the result, with no labels. "
+              "Reply with code only.\n"
               f"Task: {task}")
     if problems:
         prompt += "\nYour last script was wrong.\n" + problems
@@ -67,6 +70,35 @@ def write_script(task, problems):
         reply = json.loads(response.read())["message"]["content"]
     block = re.search(r"```(?:python|py)?\s*\n(.*?)```", reply, re.DOTALL)
     return (block.group(1) if block else reply).strip()
+
+
+def same_answer(first, second):
+    def clean(text):
+        return re.sub(r"[\s,\[\]()'\"]+", " ", text.lower()).strip(" .")
+    return clean(first) == clean(second)
+
+
+def check_answer(task, code, answer):
+    """Solve the task again another way and compare.
+
+    Returns ("match", answer), ("differs", answer) or ("unchecked", "")."""
+    if not is_harmless(code) or re.search(r"\brandom\b", code):
+        return "unchecked", ""              # unsafe to repeat, or changes every run
+    other = ""
+    for number in range(1, CHECK_ATTEMPTS + 1):
+        print(f"\n  Checking the answer a second way ({number} of {CHECK_ATTEMPTS})...")
+        check = write_script(task + "\nUse a different method from the obvious one "
+                             "(check number " + str(number) + "). Only math, cmath and "
+                             "itertools may be imported.", "")
+        if not is_harmless(check):
+            continue
+        result = run_code(check)
+        if result == DECLINED or result.get("error"):
+            continue
+        other = result["output"]
+        if same_answer(answer, other):
+            return "match", other
+    return ("differs", other) if other else ("unchecked", "")
 
 
 def learn_skill(task):
@@ -85,8 +117,17 @@ def learn_skill(task):
         if not wrong:
             answer = input("  Is this what you wanted? [y, or say what is wrong]: ").strip()
             if answer.lower() in ("y", "yes"):
-                save_skill(task, result["script"])
-                print("  Saved as a skill.")
+                verdict, other = check_answer(task, code, result["output"])
+                if verdict == "differs":
+                    print(f"\n  I doubt this answer.\n  Yours: {result['output'].strip()[:300]}"
+                          f"\n  Check: {other.strip()[:300]}")
+                    if input("  Save anyway? [y/N]: ").strip().lower() not in ("y", "yes"):
+                        problems = (f"Script:\n{code[:2000]}\nProblem: a second method "
+                                    f"printed {other[-300:]}")
+                        continue
+                save_skill(task, result["script"], verdict == "match")
+                print("  Saved as a skill ("
+                      + ("verified" if verdict == "match" else "not verified") + ").")
                 return True
             wrong = answer or "The output was not what the user wanted."
         problems = f"Script:\n{code[:2000]}\nProblem: {wrong[-600:]}"
@@ -96,5 +137,6 @@ def learn_skill(task):
 
 def print_skills():
     for skill in load_skills():
-        print(f"  {skill['task']}  ({skill['file']})")
+        mark = "verified" if skill.get("verified") else "not verified"
+        print(f"  {skill['task']}  ({skill['file']}, {mark})")
     print(f"  Folder: {SKILL_DIR}")
