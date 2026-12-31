@@ -1,6 +1,7 @@
 # ============================================================
 # PATHS
 # ============================================================
+# pyright: reportUndefinedVariable=false
 
 def get_known_folder_path(csidl, name):
     """Return a Windows known folder, including redirected locations."""

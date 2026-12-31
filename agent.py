@@ -1,4 +1,5 @@
 """Local Windows agent powered by Qwen3 8B on Ollama."""
+# pyright: reportUndefinedVariable=false
 
 import argparse
 import atexit
