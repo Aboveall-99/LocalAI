@@ -39,7 +39,10 @@ def run_code(code):
         print(f"\n{code}\n")
         if input("  Run this script? [y/N]: ").strip().lower() not in ("y", "yes"):
             return DECLINED
+    return execute_script(script)
 
+
+def execute_script(script):
     try:
         done = subprocess.run(
             [sys.executable, "-I", "-X", "utf8", str(script)], cwd=CODE_DIR,

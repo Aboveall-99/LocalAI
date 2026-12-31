@@ -193,6 +193,7 @@ _load("voice")
 
 _load("goals")
 _load("coder")
+_load("skills")
 
 # ============================================================
 # LOAD ONLY THE TOOLS A REQUEST NEEDS
@@ -1058,7 +1059,7 @@ def interactive_main():
     print("PARRYLEX v12")
     print("Model:", MODEL, "| Desktop:", get_desktop_path())
     print("Confirm risky actions:", "on" if CONFIRM_DESTRUCTIVE else "off")
-    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /auto  /voice  /goal  /goals  /undo  /exit")
+    print("Commands: /memory  /edit  /delete  /compact  /clear  /status  /tools  /trusted  /auto  /learn  /skills  /voice  /goal  /goals  /undo  /exit")
     print("          (Ctrl+C stops a reply)")
     print("=" * 55)
     if is_admin():
@@ -1086,6 +1087,16 @@ def interactive_main():
             continue
 
         low = text.lower().strip()
+        if low == "/skills":
+            print_skills()
+            continue
+        if low.startswith("/learn "):
+            task = text.strip()[7:].strip()
+            if learn_skill(task):
+                continue
+            text, low = task, task.lower()      # fall back to the other tools
+        elif use_skill(text):
+            continue
         if low in ("/resume", "/goal resume"):
             resume_latest_goal(messages)
             continue
