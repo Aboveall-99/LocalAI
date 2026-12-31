@@ -51,14 +51,16 @@ def act_in_window(window, description, action):
 
 
 def type_text(window, text):
-    text = str(text)
-    if not text or len(text) > 500:
-        return {"error": "Text must be 1 to 500 characters."}
+    text = " ".join(str(text).split())      # line breaks become spaces
+    text = text.translate(str.maketrans({"\u2019": "'", "\u2018": "'", "\u201c": '"',
+                                         "\u201d": '"', "\u2014": "-", "\u2013": "-",
+                                         "\u2026": "..."}))
+    if not text or len(text) > 3000:
+        return {"error": "Text must be 1 to 3000 characters. Shorten it."}
     if not all(" " <= c <= "~" for c in text):
-        return {"error": "Only plain characters on one line. Use press_keys for Enter."}
+        return {"error": "Only plain English characters can be typed."}
     return act_in_window(window, f"Type: {text}",
                          lambda gui: gui.write(text, interval=0.02))
-
 
 def press_keys(window, keys):
     """keys such as 'enter' or 'ctrl+s'."""
