@@ -598,7 +598,8 @@ TOOLS = [
     tool("extract_zip", "Extract an existing valid ZIP archive.", "archive_path destination",
          archive_path=S, destination=S),
     tool("run_code", "Write a Python script, run it and show the output. Use for any "
-         "request to write and run code.", "code", code=S),
+     "request to write and run code. The output is already shown to the user, "
+     "so do not repeat it.", "code", code=S),
     tool("run_command", "Run a PowerShell or CMD command. shell: powershell or cmd.",
          "command", command=S, shell=S, working_directory=S),
     tool("remember_fact",
