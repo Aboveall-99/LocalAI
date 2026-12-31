@@ -1,0 +1,57 @@
+# Write a Python script to a file, run it and print the answer.
+CODE_DIR = Path.home() / "ParrylexWorkspace"
+SAFE_IMPORTS = {"math", "cmath", "random", "itertools"}
+UNSAFE_NAMES = {"open", "exec", "eval", "compile", "__import__", "getattr", "setattr",
+                "delattr", "globals", "locals", "vars", "input", "breakpoint",
+                "__builtins__"}
+
+
+def is_harmless(code):
+    """True only for plain calculation scripts that cannot touch files or programs."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return True                          # it cannot run; let Python report it
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name not in SAFE_IMPORTS for a in node.names):
+                return False
+        elif isinstance(node, ast.ImportFrom):
+            if node.module not in SAFE_IMPORTS or any(
+                    a.name.startswith("_") or a.name == "*" for a in node.names):
+                return False
+        elif isinstance(node, ast.Name) and node.id in UNSAFE_NAMES:
+            return False
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            return False
+    return True
+
+
+def run_code(code):
+    code = str(code)
+    if not code.strip():
+        return {"error": "The script is empty."}
+    CODE_DIR.mkdir(exist_ok=True)
+    script = CODE_DIR / f"script-{datetime.now():%Y%m%d-%H%M%S-%f}.py"
+    script.write_text(code, encoding="utf-8")
+
+    if WEB_TAINTED or FILE_TAINTED or not is_harmless(code):
+        print(f"\n{code}\n")
+        if input("  Run this script? [y/N]: ").strip().lower() not in ("y", "yes"):
+            return DECLINED
+
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-X", "utf8", str(script)], cwd=CODE_DIR,
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
+            encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return {"error": "Script stopped after 60 seconds."}
+
+    print(f"\n  Script: {script}")
+    print(done.stdout[-4000:] + done.stderr[-2000:])
+    result = {"exit_code": done.returncode, "script": str(script),
+              "output": done.stdout[-2000:]}
+    if done.returncode:
+        result["error"] = done.stderr[-1500:]
+    return result

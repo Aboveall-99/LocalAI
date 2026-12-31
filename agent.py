@@ -2,6 +2,7 @@
 # pyright: reportUndefinedVariable=false
 
 import argparse
+import ast
 import atexit
 import base64
 import ctypes
@@ -19,6 +20,7 @@ import socket
 import string
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -190,12 +192,16 @@ _load("browser")
 _load("voice")
 
 _load("goals")
+_load("coder")
 
 # ============================================================
 # LOAD ONLY THE TOOLS A REQUEST NEEDS
 # ============================================================
 
 TOOL_GROUPS = {
+    "code": (
+        r"scripts?|python|code",
+        "run_code"),
     "file_search": (
         r"contents?|read|metadata|largest|"
         r"biggest|sizes?|size|scan|tree|files?|director\w*|folders?|desktop|"
@@ -296,6 +302,11 @@ def select_tools(messages):
     if requires_gpu_usage(recent):
         wanted = {"gpu_usage"}
         return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
+
+    # Writing and running a script gets one tool, so it is not squeezed into a command.
+    if (re.search(r"\b(?:write|create|make)\b.*\b(?:script|code)\b", recent, re.IGNORECASE)
+            and re.search(r"\brun\b", recent, re.IGNORECASE)):
+        return [t for t in TOOLS if t["function"]["name"] in {"run_code"} | ALWAYS]
 
     file_context = bool(re.search(
         r"\b(?:files?|folders?|directories?|documents?|downloads?|desktop|"
@@ -445,7 +456,7 @@ FUNCTIONS = {f.__name__: f for f in (
     edit_file, delete_file,
     spell_check, copy_file, move_file, rename_file, file_metadata,
     search_filesystem, recursive_scan, bulk_operation, create_zip, extract_zip,
-    run_command, largest_files, list_apps, open_app, close_app,
+    run_command, run_code, largest_files, list_apps, open_app, close_app,
     system_usage, top_processes, process_details, end_process,
     gpu_usage, set_volume, set_brightness, power_action,
     remember_fact, forget_fact,
@@ -586,6 +597,8 @@ TOOLS = [
          source=S, destination=S),
     tool("extract_zip", "Extract an existing valid ZIP archive.", "archive_path destination",
          archive_path=S, destination=S),
+    tool("run_code", "Write a Python script, run it and show the output. Use for any "
+         "request to write and run code.", "code", code=S),
     tool("run_command", "Run a PowerShell or CMD command. shell: powershell or cmd.",
          "command", command=S, shell=S, working_directory=S),
     tool("remember_fact",
