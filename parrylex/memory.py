@@ -738,7 +738,7 @@ def build_system_prompt(recent_user_text="", include_session_summaries=True):
     used = len(core_header) + len(core_footer)
     for line in core_lines:
         if used + len(line) + 1 > MAX_CORE_MEMORY_CHARS:
-            break
+            continue                      # shorter entries may still fit
         core_block.append(line)
         used += len(line) + 1
     core_block.append(core_footer)
@@ -895,22 +895,56 @@ def remember_fact(fact="", type="", key="", value=""):
     return result
 
 
+def _scrub_legacy_file(path, kw):
+    """Remove matching entries from the old JSON file kept after migration."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, list):
+        return
+    kept = [item for item in data if kw not in (
+        " ".join(str(item.get(f, "")) for f in ("key", "value"))
+        if isinstance(item, dict) else str(item)).lower()]
+    if len(kept) < len(data):
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(kept, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+
+
 def forget_fact(keyword):
-    """Remove saved memories matching a keyword."""
+    """Permanently erase memories and session notes that mention a keyword."""
     kw = str(keyword).strip().lower()
     if len(kw) < 3:
         return {"error": "Give a keyword of at least 3 characters."}
-    memories = load_memory()
-    kept = [
-        m for m in memories
-        if kw not in m.get("key", "").lower() and kw not in m.get("value", "").lower()
-    ]
-    if len(kept) < len(memories):
-        for m in memories:
-            if m not in kept:
-                print(f"  Forgetting: {m['key']} {m['value']}")
-        save_memory(kept)
-    return {"success": True, "removed": len(memories) - len(kept)}
+    _ensure_memory_migrated()
+    wait_for_memory_extraction()          # so a pending save cannot restore it
+    with local_state.connect() as connection:
+        connection.execute("PRAGMA secure_delete = ON")
+        facts = [row for row in connection.execute(
+            "SELECT id, key, value, evidence, valid_until FROM semantic_memories")
+            if kw in f"{row['key']} {row['value']} {row['evidence']}".lower()]
+        episodes = [row for row in connection.execute(
+            "SELECT id, summary, topics_json FROM episodic_memories")
+            if kw in f"{row['summary']} {row['topics_json']}".lower()]
+        for row in facts:
+            if row["valid_until"] is None:
+                print(f"  Forgetting: {row['key']} {row['value']}")
+        for table, tier, rows in (("semantic_memories", "semantic", facts),
+                                  ("episodic_memories", "episodic", episodes)):
+            for row in rows:
+                item_id = f"{tier}:{row['id']}"
+                connection.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
+                connection.execute("DELETE FROM memory_fts WHERE item_id = ?", (item_id,))
+                connection.execute(
+                    "DELETE FROM memory_embeddings WHERE item_id = ?", (item_id,))
+        connection.execute(
+            "DELETE FROM working_memory WHERE instr(lower(value), ?) > 0", (kw,))
+        if facts or episodes:                 # rebuild the index without old text
+            connection.execute("INSERT INTO memory_fts(memory_fts) VALUES ('optimize')")
+    for path in (MEMORY_FILE, SESSIONS_FILE):
+        _scrub_legacy_file(path, kw)
+    return {"success": True, "removed": len(facts), "session_notes_removed": len(episodes)}
 
 
 def _consolidate_episodes_if_due():
@@ -1058,7 +1092,7 @@ def extract_memories_from_turn(user_text):
         "format": "json",
         "keep_alive": KEEP_ALIVE,
         "options": {
-            **OPTIONS, "temperature": 0, "num_ctx": 2048, "num_predict": 512,
+            **OPTIONS, "temperature": 0, "num_predict": 512,   # same num_ctx: no reload
         },
     }
     with post(payload) as response:
@@ -1151,4 +1185,3 @@ def wait_for_memory_extraction(timeout=30):
     if pending:
         print("  [Memory extraction is still running; it will be saved when complete.]")
     return results
-
