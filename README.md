@@ -83,10 +83,11 @@ MODEL = "qwen3:8b"
 ```
 
 PDF and Office support uses `pypdf`, `openpyxl` and `python-docx`, installed by
-`requirements.txt`. Parrylex can inspect/merge PDFs and extract selected pages;
-read and update `.xlsx` workbooks; read and write plain-text `.docx` documents;
-and convert PDF/DOCX to TXT, TXT to DOCX, and XLSX/CSV in either direction.
-DOC/DOCX-to-PDF conversion uses installed Microsoft Word or LibreOffice;
+`requirements.txt`. Parrylex can create page-count-checked PDFs from text,
+inspect/merge PDFs and extract selected pages; read and update `.xlsx` workbooks;
+read and write plain-text `.docx` documents; and convert PDF/DOCX to TXT, TXT to
+DOCX, and XLSX/CSV in either direction. Creating PDFs from text and
+DOC/DOCX-to-PDF conversion use installed Microsoft Word or LibreOffice;
 PDF-to-DOCX conversion uses Microsoft Word's PDF import. These suites are not
 bundled or installed by Parrylex. Scanned-PDF OCR and legacy `.xls` are not
 supported. Document writes are backed up for undo.

@@ -413,6 +413,12 @@ class ToolRoutingTests(unittest.TestCase):
 
     def test_document_file_requests_route_to_format_specific_tools(self):
         self.assertIn(
+            "write_pdf_document",
+            selected_tools(
+                "Create a three-page PDF about mountain goats on the Desktop."
+            ),
+        )
+        self.assertIn(
             "read_pdf", selected_tools("Read the text from report.pdf")
         )
         self.assertIn(
@@ -439,6 +445,90 @@ class ToolRoutingTests(unittest.TestCase):
             "convert_document",
             selected_tools("Convert report.pdf to an editable Word document"),
         )
+
+    def test_write_pdf_document_creates_and_verifies_exact_page_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "mountain-goats.pdf"
+            pages = [
+                "Mountain Goats\nPage one content.",
+                "Habitat and diet\nPage two content.",
+                "Conservation\nPage three content.",
+            ]
+            source_paths = []
+
+            def fake_conversion(source, destination):
+                source_paths.append(source)
+                paragraphs = [
+                    paragraph.text for paragraph in Document(source).paragraphs
+                    if paragraph.text
+                ]
+                self.assertEqual(paragraphs, [
+                    "Mountain Goats", "Page one content.",
+                    "Habitat and diet", "Page two content.",
+                    "Conservation", "Page three content.",
+                ])
+                writer = PdfWriter()
+                for _ in pages:
+                    writer.add_blank_page(width=200, height=200)
+                writer.write(destination)
+
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent._paths, "BACKUP_DIR", root / "backups"):
+                    with patch.object(
+                            agent._files, "_convert_word_document_to_pdf",
+                            side_effect=fake_conversion):
+                        result = agent.write_pdf_document(str(path), pages)
+
+            self.assertTrue(result["success"])
+            self.assertEqual(result["page_count"], 3)
+            self.assertEqual(len(PdfReader(path).pages), 3)
+            self.assertFalse(source_paths[0].exists())
+            messages = [
+                {"role": "assistant", "tool_calls": [{
+                    "function": {
+                        "name": "write_pdf_document",
+                        "arguments": {"path": str(path), "pages": pages},
+                    }
+                }]},
+                {"role": "tool", "tool_name": "write_pdf_document",
+                 "content": json.dumps(result)},
+            ]
+            self.assertEqual(agent.goal_outcome_problem(messages), "")
+
+            wrong_page_count = PdfWriter()
+            wrong_page_count.add_blank_page(width=200, height=200)
+            wrong_page_count.add_blank_page(width=200, height=200)
+            wrong_page_count.write(path)
+            self.assertIn(
+                "unexpected page count",
+                agent.goal_outcome_problem(messages),
+            )
+
+    def test_write_pdf_document_rejects_conversion_page_overflow(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "one-page.pdf"
+
+            def fake_conversion(_source, destination):
+                writer = PdfWriter()
+                writer.add_blank_page(width=200, height=200)
+                writer.add_blank_page(width=200, height=200)
+                writer.write(destination)
+
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent._paths, "BACKUP_DIR", root / "backups"):
+                    with patch.object(
+                            agent._files, "_convert_word_document_to_pdf",
+                            side_effect=fake_conversion):
+                        result = agent.write_pdf_document(
+                            str(path), ["A page that overflowed."]
+                        )
+
+            self.assertIn("instead of the requested 1", result["error"])
+            self.assertFalse(path.exists())
 
     def test_pdf_tools_read_merge_and_extract_pages(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1233,9 +1323,12 @@ class ToolRoutingTests(unittest.TestCase):
                         with patch.object(agent, "post", return_value=Response()) as post:
                             steps = agent.make_plan("Update settings.json.")
 
-        planner_prompt = post.call_args.args[0]["messages"][0]["content"]
+        planner_messages = post.call_args.args[0]["messages"]
+        planner_prompt = planner_messages[0]["content"]
         self.assertEqual(steps, ["Update settings.json."])
         self.assertNotIn("roster.csv", planner_prompt)
+        self.assertIn("For new PDFs from text, use write_pdf_document",
+                      planner_messages[1]["content"])
 
     def test_goal_steps_run_without_unrelated_session_summaries(self):
         with tempfile.TemporaryDirectory() as temporary:

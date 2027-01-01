@@ -1291,6 +1291,48 @@ def _convert_word_document_to_pdf(source, destination):
         ) from error
 
 
+def write_pdf_document(path, pages):
+    """Create a PDF from page-oriented text using Word or LibreOffice."""
+    file_path = resolve_path(path)
+    if file_path.suffix.lower() != ".pdf":
+        return {"error": "The destination must have a .pdf extension."}
+    if not isinstance(pages, list) or not pages:
+        return {"error": "Provide a non-empty list of page text."}
+    if len(pages) > 100:
+        return {"error": "PDF creation is limited to 100 pages."}
+    if any(not isinstance(page, str) or not page.strip() for page in pages):
+        return {"error": "Every PDF page must contain non-empty text."}
+    if sum(len(page) for page in pages) > 1_000_000:
+        return {"error": "PDF content exceeds the 1,000,000-character limit."}
+
+    document = Document()
+    for index, page in enumerate(pages):
+        if index:
+            document.add_page_break()
+        for paragraph in page.splitlines() or [page]:
+            document.add_paragraph(paragraph)
+
+    def render_pdf(temporary_pdf):
+        with tempfile.TemporaryDirectory(prefix="parrylex-pdf-") as temporary_dir:
+            source = Path(temporary_dir) / "source.docx"
+            document.save(source)
+            _convert_word_document_to_pdf(source, temporary_pdf)
+        page_count = len(_pdf_reader(temporary_pdf).pages)
+        if page_count != len(pages):
+            raise RuntimeError(
+                f"Generated {page_count} PDF pages instead of the requested "
+                f"{len(pages)}. Shorten or reorganize the page content and retry."
+            )
+
+    try:
+        result = _write_document_output(file_path, render_pdf)
+    except RuntimeError as error:
+        return {"error": str(error)}
+    if result.get("success"):
+        result["page_count"] = len(pages)
+    return result
+
+
 def convert_document(source, destination, sheet=""):
     """Convert documents, including Word/PDF pairs when a suite is installed."""
     source_path = resolve_path(source)

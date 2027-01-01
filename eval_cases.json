@@ -111,6 +111,11 @@
     "excluded_tools": ["system_usage", "gpu_usage"]
   },
   {
+    "prompt": "Create a three-page PDF about mountain goats on my Desktop.",
+    "expected_tools": ["write_pdf_document"],
+    "excluded_tools": ["convert_document"]
+  },
+  {
     "prompt": "Convert report.docx to PDF.",
     "expected_tools": ["convert_document"]
   },

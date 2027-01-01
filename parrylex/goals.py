@@ -106,8 +106,10 @@ def make_plan(goal, context=""):
          "repeat work from earlier conversation, assume setup tasks, or invent files. "
          "Create folders and files before using them. When creating a text file with "
          "initial content, create it with that content in one step; do not add a "
-         "separate write step. Every step must call a needed tool. Data that has to be generated or "
-         "calculated is one step using run_code, which writes the files itself. Omit generic "
+         "separate write step. Every step must call a needed tool. Calculated data "
+         "is one step using run_code, which writes the files itself. For new PDFs "
+         "from text, use write_pdf_document with one string per requested page; "
+         "convert_document only converts an existing source file. Omit generic "
          "ensure/confirm/final steps; include verification only when a read-only tool "
          "can perform it. For an existing CSV row addition, use append_csv_row with "
          "values in header order. Keep patterns such as *.txt exactly, as one move step each."},
@@ -306,11 +308,12 @@ GOAL_FILE_MUTATIONS = {
     "create_placeholder_png", "append_csv_row", "delete_file",
     "delete_directory", "copy_file", "move_file", "rename_file",
     "create_zip", "extract_zip", "merge_pdf_files", "extract_pdf_pages",
-    "write_excel_workbook", "write_word_document", "convert_document",
+    "write_pdf_document", "write_excel_workbook", "write_word_document",
+    "convert_document",
 }
 GOAL_WRITE_TOOLS = {
     "create_text_file", "write_text_file", "edit_file",
-    "write_excel_workbook", "write_word_document",
+    "write_pdf_document", "write_excel_workbook", "write_word_document",
 }
 
 
@@ -400,6 +403,7 @@ def goal_outcome_problem(messages):
             "extract_zip": ("destination",),
             "merge_pdf_files": ("path",),
             "extract_pdf_pages": ("path",),
+            "write_pdf_document": ("path",),
             "write_excel_workbook": ("path",),
             "write_word_document": ("path",),
             "convert_document": ("path",),
@@ -428,7 +432,8 @@ def goal_outcome_problem(messages):
             elif name == "create_zip":
                 if not path.is_file() or not zipfile.is_zipfile(path):
                     return f"The resulting ZIP archive is missing or invalid: {path}"
-            elif name in {"merge_pdf_files", "extract_pdf_pages"}:
+            elif name in {
+                    "merge_pdf_files", "extract_pdf_pages", "write_pdf_document"}:
                 if not path.is_file():
                     return f"The resulting PDF is missing: {path}"
                 reader = PdfReader(path, strict=False)
