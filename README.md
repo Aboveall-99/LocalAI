@@ -49,6 +49,7 @@ flowchart LR
 
 - **Intent-based tool selection** sends a focused set of tools for the current request, with a small fallback set for uncommon requests.
 - **Direct file copying** avoids loading large files into the model context; text-writing tools reject common binary formats, and a valid transparent PNG placeholder is supported.
+- **Resilient web search** queries several established providers together, retries one transient failure, and does not answer from memory when sources fail.
 - **Windows UI Automation** exposes named controls and actions; coordinate-based input remains a fallback for inaccessible apps.
 - **Cached app discovery** combines Start-menu apps and shortcuts to reduce repeated lookup time.
 - **Streaming responses** show text as it is generated.

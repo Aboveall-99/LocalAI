@@ -3,7 +3,9 @@ import csv
 import io
 import json
 import struct
+import sys
 import tempfile
+import types
 import unittest
 import zlib
 from pathlib import Path
@@ -123,6 +125,79 @@ class ToolRoutingTests(unittest.TestCase):
 
         ask.assert_not_called()
         self.assertIn("couldn't verify", messages[-1]["content"])
+
+    def test_search_retries_and_ranks_deduplicated_multi_engine_results(self):
+        calls = []
+
+        class FakeDDGS:
+            def __init__(self, timeout):
+                self.timeout = timeout
+
+            def text(self, query, **options):
+                calls.append((self.timeout, query, options))
+                if len(calls) == 1:
+                    raise RuntimeError("temporary provider failure")
+                return [
+                    {
+                        "title": "Generic graphics listings",
+                        "href": "https://shop.example/gpu",
+                        "body": "Browse graphics products",
+                    },
+                    {
+                        "title": "RTX 5090 current price",
+                        "href": "https://shop.example/rtx-5090?utm_source=search",
+                        "body": "Current price: $1,999",
+                    },
+                    {
+                        "title": "RTX 5090 current price",
+                        "href": "https://www.shop.example/rtx-5090?utm_campaign=other",
+                        "body": "Current price: $1,999",
+                    },
+                ]
+
+        ddgs = types.ModuleType("ddgs")
+        setattr(ddgs, "DDGS", FakeDDGS)
+        output = io.StringIO()
+        with patch.dict(sys.modules, {"ddgs": ddgs}):
+            with patch.object(agent.time, "sleep") as sleep:
+                with contextlib.redirect_stdout(output):
+                    results, source = agent.search_ddgs(
+                        "What's the current price of an RTX 5090?"
+                    )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][0], 8)
+        self.assertEqual(
+            calls[1][2],
+            {
+                "backend": agent.SEARCH_BACKENDS,
+                "max_results": agent.SEARCH_FETCH_LIMIT,
+            },
+        )
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["title"], "RTX 5090 current price")
+        self.assertEqual(source, "DDGS multi-engine")
+        sleep.assert_called_once_with(0.25)
+        self.assertIn("1/2", output.getvalue())
+
+    def test_web_search_falls_back_to_wikipedia_after_provider_failure(self):
+        wikipedia_result = {
+            "title": "Example article",
+            "url": "https://en.wikipedia.org/wiki/Example",
+            "snippet": "A factual summary",
+        }
+        with patch.object(agent, "WEB_TAINTED", False):
+            with patch.object(agent, "search_ddgs", return_value=([], "")):
+                with patch.object(agent, "search_wikipedia",
+                                  return_value=[wikipedia_result]):
+                    with patch.object(agent, "add_excerpts") as excerpts:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            result = agent.web_search("example fact")
+                        self.assertTrue(agent.WEB_TAINTED)
+
+        self.assertEqual(result["source"], "Wikipedia only")
+        self.assertEqual(result["results"], [wikipedia_result])
+        excerpts.assert_called_once()
 
     def test_desktop_text_entry_exposes_ui_automation(self):
         tools = selected_tools("Write a message in Notepad")
