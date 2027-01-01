@@ -297,8 +297,59 @@ WEB_STEP = re.compile(r"\b(web|online|internet|news|latest|website|url)\b|https?
                       re.IGNORECASE)
 
 
+def is_csv_row_update_request(text):
+    """Recognize additions to an existing CSV without confusing file creation."""
+    source = str(text)
+    if not re.search(r"\b(?:add|append|insert|record|include)\b",
+                     source, re.IGNORECASE):
+        return False
+    creates_csv = (
+        re.search(r"\b(?:create|generate|build)\b.{0,40}"
+                  r"\b(?:csv|tsv|spreadsheet|workbook)\b",
+                  source, re.IGNORECASE)
+        or re.search(r"\bmake\s+(?:a|an|new)\b.{0,30}"
+                     r"\b(?:csv|tsv|spreadsheet|workbook)\b",
+                     source, re.IGNORECASE)
+    )
+    if creates_csv:
+        return False
+    if re.search(r"\b(?:csv|tsv|spreadsheet|excel|workbook)\b|"
+                 r"\.(?:csv|tsv|xlsx?)\b", source, re.IGNORECASE):
+        return True
+    artifacts = relevant_artifacts(local_state.list_artifacts(), source)
+    return any(
+        re.search(r"\.(?:csv|tsv)\b", str(item.get("path", "")), re.IGNORECASE)
+        for item in artifacts
+    )
+
+
+def csv_row_tools(text, include_plan=False):
+    wanted = {"append_csv_row"}
+    if re.search(r"\b(?:read|check|verify|confirm|count|parse|validate|"
+                 r"how many|entries|rows?)\b", str(text), re.IGNORECASE):
+        wanted.add("read_text_file")
+    if include_plan:
+        wanted |= ALWAYS
+        artifacts = relevant_artifacts(local_state.list_artifacts(), text)
+        known_csv = any(
+            re.search(r"\.(?:csv|tsv)\b", str(item.get("path", "")),
+                      re.IGNORECASE)
+            for item in artifacts
+        )
+        has_explicit_path = bool(re.search(
+            r"(?:[A-Z]:[\\/]|\\\\|\b(?:Desktop|Documents|Downloads)[\\/]|"
+            r"[\w.-]+[\\/][\w.-]+)",
+            str(text), re.IGNORECASE,
+        ))
+        if not known_csv and not has_explicit_path:
+            wanted.add("search_filesystem")
+    return [item for item in TOOLS if item["function"]["name"] in wanted]
+
+
 def goal_tools(step):
     """Everyday tools plus any group the step mentions. A step cannot plan again."""
+    if is_csv_row_update_request(step):
+        return csv_row_tools(step)
     wanted = set(GOAL_CORE)
     for pattern, names in TOOL_GROUPS.values():
         if re.search(rf"(?<!\w)(?:{pattern})(?!\w)", step, re.IGNORECASE):
@@ -341,6 +392,8 @@ def select_tools(messages):
         if requires_system_usage(recent):
             wanted.add("system_usage")
         return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
+    if is_csv_row_update_request(recent):
+        return csv_row_tools(recent, include_plan=True)
 
     # Writing and running a script gets one tool, so it is not squeezed into a command.
     latest = user_turns[-1] if user_turns else ""     # not an earlier request
@@ -350,7 +403,8 @@ def select_tools(messages):
 
     file_context = bool(re.search(
         r"\b(?:files?|folders?|directories?|documents?|downloads?|desktop|"
-        r"zip|archives?|paths?|recycle|trash|bin)\b|[A-Z]:[\\/]|\\\\|"
+        r"zip|archives?|paths?|recycle|trash|bin|csv|tsv|xlsx?|"
+        r"spreadsheet|workbook|dataset|table)\b|[A-Z]:[\\/]|\\\\|"
         r"\w+\.\w{2,4}",
         recent, re.IGNORECASE,
     ))

@@ -71,7 +71,9 @@ def make_plan(goal, context=""):
         if context else ""
     )
     ask = [
-        build_system_prompt(recent_user_text=goal),
+        build_system_prompt(
+            recent_user_text=goal, include_session_summaries=False
+        ),
         {"role": "user", "content":
          f"Plan only this goal: {goal}\n{context_block}"
          f"Tools available: {tools}\n"
@@ -109,9 +111,24 @@ def make_plan(goal, context=""):
 
 
 def planning_context(messages, goal=""):
-    """Provide matching observed paths without carrying prior task instructions."""
+    """Provide relevant saved and observed paths without old task instructions."""
     entries = []
-    filenames = file_mentions(goal)
+    seen = set()
+
+    def add_path(label, field, path):
+        if not isinstance(path, str) or not path.strip():
+            return
+        if not relevant_artifacts([{"path": path}], goal):
+            return
+        key = path.replace("/", "\\").casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append(f"{label} returned {field}: {path}")
+
+    for artifact in relevant_artifacts(local_state.list_artifacts(), goal):
+        add_path("saved artifact", "path", artifact.get("path"))
+
     path_fields = ("path", "destination", "new_path", "archive", "directory")
     for message in messages:
         if message.get("role") != "tool":
@@ -125,13 +142,7 @@ def planning_context(messages, goal=""):
             continue
         label = str(message.get("tool_name", "tool"))
         for field in path_fields:
-            path = result.get(field)
-            if not isinstance(path, str) or not path.strip():
-                continue
-            basename = path.replace("/", "\\").rstrip("\\").rsplit("\\", 1)[-1]
-            if filenames and basename.casefold() not in filenames:
-                continue
-            entries.append(f"{label} returned {field}: {path}")
+            add_path(label, field, result.get(field))
     return "\n".join(entries[-8:])[-5000:]
 
 
@@ -299,6 +310,12 @@ def run_goal(goal, messages, saved_goal=None):
 
     if goal_id is None:
         goal_id = local_state.create_goal(goal, steps)
+    original_system = None
+    if messages and messages[0].get("role") == "system":
+        original_system = messages[0]
+        messages[0] = build_system_prompt(
+            recent_user_text=goal, include_session_summaries=False
+        )
     IN_GOAL = True
     done = [f"step {index + 1}: previously completed"
             for index in range(first_step)]
@@ -418,6 +435,8 @@ def run_goal(goal, messages, saved_goal=None):
         IN_GOAL = False
         GOAL_STEP = ""
         GOAL_FAILED_CALLS.clear()
+        if original_system is not None:
+            messages[0] = original_system
 
 
 def resume_latest_goal(messages):

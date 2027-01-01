@@ -184,9 +184,9 @@ def _memory_relevance(entry, recent_text):
     return score
 
 
-def build_system_prompt(recent_user_text=""):
+def build_system_prompt(recent_user_text="", include_session_summaries=True):
     memories = load_memory()
-    sessions = load_sessions()
+    sessions = load_sessions() if include_session_summaries else []
     parts = [SYSTEM_PROMPT]
 
     if memories:
@@ -222,17 +222,9 @@ def build_system_prompt(recent_user_text=""):
         recent_notes = "\n".join(f"- {s}" for s in sessions)
         parts.append(f"Recent Session Summaries (oldest to newest):\n{recent_notes}")
 
-    artifacts = local_state.list_artifacts()
-    requested_files = {
-        name.casefold()
-        for name in re.findall(r"\b[\w-]+\.[A-Za-z0-9]{1,10}\b", recent_user_text)
-    }
-    if requested_files:
-        artifacts = [
-            item for item in artifacts
-            if item["path"].replace("/", "\\").rstrip("\\").rsplit("\\", 1)[-1]
-            .casefold() in requested_files
-        ]
+    artifacts = relevant_artifacts(
+        local_state.list_artifacts(), recent_user_text
+    )
     if artifacts:
         lines = [
             f"- [{item['kind']}] {item['path']} (from {item['tool_name']})"
@@ -245,6 +237,74 @@ def build_system_prompt(recent_user_text=""):
         )
 
     return {"role": "system", "content": "\n\n".join(parts)}
+
+
+def _contains_word_sequence(words, sequence):
+    return bool(sequence) and any(
+        words[index:index + len(sequence)] == sequence
+        for index in range(len(words) - len(sequence) + 1)
+    )
+
+
+def _artifact_relevance(path, request_text):
+    text = str(request_text).casefold()
+    normalized = re.sub(r"[^a-z0-9]+", " ", text).split()
+    path_parts = [part for part in str(path).replace("/", "\\").split("\\")
+                  if part]
+    if not normalized or not path_parts:
+        return 0
+
+    basename = path_parts[-1].casefold()
+    requested_names = {
+        name.casefold()
+        for name in re.findall(r"\b[\w-]+\.[A-Za-z0-9]{1,10}\b", text)
+    }
+    if basename in requested_names:
+        return 100
+
+    stem, separator, suffix = basename.rpartition(".")
+    stem_words = re.sub(r"[^a-z0-9]+", " ", stem if separator else basename).split()
+    if _contains_word_sequence(normalized, stem_words):
+        return 90
+
+    for folder in path_parts[:-1]:
+        folder_words = re.sub(r"[^a-z0-9]+", " ", folder.casefold()).split()
+        if len(folder_words) > 1 and _contains_word_sequence(normalized, folder_words):
+            return 70
+
+    extension_terms = {
+        "csv": ("csv", "spreadsheet", "table"),
+        "tsv": ("tsv", "spreadsheet", "table"),
+        "xlsx": ("xlsx", "excel", "workbook", "spreadsheet"),
+        "xls": ("xls", "excel", "workbook", "spreadsheet"),
+    }
+    if any(
+        _contains_word_sequence(normalized, term.split())
+        for term in extension_terms.get(suffix, ())
+    ):
+        return 50
+
+    if (re.search(r"\b(?:that|this|same|previous|earlier|existing|saved|last)\b",
+                  text)
+            and re.search(r"\b(?:file|folder|csv|spreadsheet|table|document|sheet)\b",
+                          text)):
+        return 10
+    return 0
+
+
+def relevant_artifacts(artifacts, request_text):
+    """Return only saved paths that match a filename, folder, or file-type reference."""
+    if not str(request_text).strip():
+        return list(artifacts)
+    scored = [
+        (_artifact_relevance(item.get("path", ""), request_text), item)
+        for item in artifacts
+    ]
+    best_score = max((score for score, _ in scored), default=0)
+    if not best_score:
+        return []
+    matches = [item for score, item in scored if score == best_score]
+    return matches[:1] if best_score == 10 else matches[:8]
 
 
 def remember_fact(fact="", type="", key="", value=""):

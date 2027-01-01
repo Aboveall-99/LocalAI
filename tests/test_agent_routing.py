@@ -202,6 +202,51 @@ class ToolRoutingTests(unittest.TestCase):
 
         self.assertIn("append_csv_row", tools)
 
+    def test_natural_csv_followup_routes_to_focused_tools_using_saved_artifact(self):
+        request = (
+            "Could you add Morgan Lee to the roster as Supplies, Yes? Their name "
+            "has a comma, so make sure the CSV still parses as three columns. "
+            "Then read it back and tell me how many entries it has."
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              Path(temporary) / "state.sqlite3"):
+                agent.local_state.record_artifact(
+                    r"C:\data\roster.csv", "file", "create_text_file"
+                )
+                agent.local_state.record_artifact(
+                    r"C:\data\unrelated.csv", "file", "create_text_file"
+                )
+                tools = selected_tools(request)
+
+        self.assertEqual(tools, {
+            "append_csv_row", "read_text_file", "plan_task",
+        })
+
+    def test_csv_row_request_without_a_saved_path_can_search_for_the_file(self):
+        request = "Add a row to roster.csv and read it back."
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              Path(temporary) / "state.sqlite3"):
+                tools = selected_tools(request)
+
+        self.assertIn("append_csv_row", tools)
+        self.assertIn("search_filesystem", tools)
+        self.assertIn("read_text_file", tools)
+
+    def test_goal_csv_row_step_uses_only_csv_and_verification_tools(self):
+        tools = {
+            tool["function"]["name"]
+            for tool in agent.goal_tools(
+                r"Add a row to C:\data\roster.csv, then read it back."
+            )
+        }
+
+        self.assertEqual(tools, {"append_csv_row", "read_text_file"})
+        self.assertFalse(agent.is_csv_row_update_request(
+            "Create a new CSV spreadsheet for the volunteer roster."
+        ))
+
     def test_append_csv_row_validates_header_quotes_cells_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -713,12 +758,34 @@ class ToolRoutingTests(unittest.TestCase):
                 agent.local_state.record_artifact(
                     r"C:\data\settings.json", "file", "create_text_file"
                 )
-                prompt = agent.build_system_prompt(
-                    recent_user_text="Update settings.json."
-                )["content"]
+                with patch.object(agent, "load_memory", return_value=[]):
+                    with patch.object(agent, "load_sessions", return_value=[]):
+                        prompt = agent.build_system_prompt(
+                            recent_user_text="Update settings.json."
+                        )["content"]
 
         self.assertIn(r"C:\data\settings.json", prompt)
         self.assertNotIn("roster.csv", prompt)
+
+    def test_system_context_resolves_natural_artifact_name_without_extension(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                agent.local_state.record_artifact(
+                    r"C:\data\roster.csv", "file", "create_text_file"
+                )
+                agent.local_state.record_artifact(
+                    r"C:\data\unrelated.csv", "file", "create_text_file"
+                )
+                with patch.object(agent, "load_memory", return_value=[]):
+                    with patch.object(agent, "load_sessions", return_value=[]):
+                        prompt = agent.build_system_prompt(
+                            recent_user_text="Add another person to the roster."
+                        )["content"]
+
+        self.assertIn(r"C:\data\roster.csv", prompt)
+        self.assertNotIn("unrelated.csv", prompt)
 
     def test_planning_context_keeps_relevant_paths_not_prior_task_instructions(self):
         context = agent.planning_context([
@@ -734,6 +801,100 @@ class ToolRoutingTests(unittest.TestCase):
         self.assertIn("settings.json", context)
         self.assertNotIn("roster.csv", context)
         self.assertNotIn("fourth row", context)
+
+    def test_planning_context_recovers_saved_artifact_after_history_is_trimmed(self):
+        goal = (
+            "Add Morgan Lee to the roster as Supplies, Yes, then read it back."
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              Path(temporary) / "state.sqlite3"):
+                agent.local_state.record_artifact(
+                    r"C:\data\roster.csv", "file", "create_text_file"
+                )
+                agent.local_state.record_artifact(
+                    r"C:\data\unrelated.csv", "file", "create_text_file"
+                )
+                context = agent.planning_context(
+                    [{"role": "system", "content": "system prompt"}], goal
+                )
+
+        self.assertIn(r"C:\data\roster.csv", context)
+        self.assertNotIn("unrelated.csv", context)
+        self.assertEqual(agent.plan_problem(goal, [
+            "Append Morgan Lee to C:\\data\\roster.csv.",
+            "Read C:\\data\\roster.csv and report the number of entries.",
+        ], context), "")
+
+    def test_goal_planner_does_not_receive_unrelated_session_summaries(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "message": {"content": json.dumps({
+                        "steps": ["Update settings.json."]
+                    })}
+                }).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              Path(temporary) / "state.sqlite3"):
+                with patch.object(agent, "load_memory", return_value=[]):
+                    with patch.object(agent, "load_sessions", return_value=[
+                            "Earlier task: add a row to unrelated roster.csv."]):
+                        with patch.object(agent, "post", return_value=Response()) as post:
+                            steps = agent.make_plan("Update settings.json.")
+
+        planner_prompt = post.call_args.args[0]["messages"][0]["content"]
+        self.assertEqual(steps, ["Update settings.json."])
+        self.assertNotIn("roster.csv", planner_prompt)
+
+    def test_goal_steps_run_without_unrelated_session_summaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "marker.txt"
+            messages = [{"role": "system", "content": "original system"}]
+            tool_reply = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "function": {
+                        "name": "create_text_file",
+                        "arguments": {"path": str(path), "content": "marker"},
+                    }
+                }],
+            }
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent, "make_plan", return_value=[
+                        f"Create {path} containing a marker."]):
+                    with patch.object(agent, "load_sessions", return_value=[
+                            "Earlier task: add a row to unrelated roster.csv."]):
+                        with patch.object(agent, "load_memory", return_value=[]):
+                            with patch.object(agent, "ask_qwen", side_effect=[
+                                    tool_reply,
+                                    {"role": "assistant", "content": "Created it."},
+                            ]) as ask:
+                                with patch.object(agent, "execute_tool", return_value={
+                                        "success": True, "path": str(path)}):
+                                    with patch.object(agent, "AUTONOMOUS", True):
+                                        with contextlib.redirect_stdout(io.StringIO()):
+                                            agent.run_goal(
+                                                "Create a marker file.", messages
+                                            )
+
+        prompts = [
+            call.args[0][0]["content"] for call in ask.call_args_list
+        ]
+        self.assertTrue(prompts)
+        self.assertTrue(all("unrelated roster.csv" not in prompt
+                            for prompt in prompts))
+        self.assertEqual(messages[0]["content"], "original system")
 
     def test_goal_plan_rejects_unrequested_file_actions(self):
         problem = agent.plan_problem(
