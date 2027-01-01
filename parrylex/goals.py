@@ -268,11 +268,18 @@ def plan_problem(goal, steps, context=""):
         if pattern not in plan:
             return f"The plan left out {pattern}. Use that exact pattern in a step."
     wants_files = re.search(r"\b(files?|dummy|write|notes?|put|add)\b", goal, re.IGNORECASE)
-    if not wants_files and re.search(r"\bcreate (a |an )?(new )?(text |image |dummy )?file",
+    if not wants_files and not file_mentions(goal) and re.search(r"\bcreate (a |an )?(new )?(text |image |dummy )?file",
                                      plan):
         return "The user did not ask for new files. Remove those steps."
     allowed_files = file_mentions(goal + " " + context)
     unexpected_files = file_mentions(plan) - allowed_files
+    # "convert it to a pdf" names no file, so allow the same name with that type.
+    stems = {name.rsplit(".", 1)[0] for name in allowed_files}
+    unexpected_files = {
+        name for name in unexpected_files
+        if not (name.rsplit(".", 1)[0] in stems
+                and re.search(rf"\b{name.rsplit('.', 1)[-1]}\b", goal, re.IGNORECASE))
+    }
     if unexpected_files:
         name = sorted(unexpected_files)[0]
         return f"The plan introduced unrelated file {name}. Use only files in the goal or context."
@@ -1175,5 +1182,3 @@ def clear_file_index():
     if not confirm("Clear the local search index? Original files will not be changed."):
         return DECLINED
     return file_index_instance().clear()
-
-
