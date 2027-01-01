@@ -27,8 +27,31 @@ def is_harmless(code):
     return True
 
 
+def localize_paths(code):
+    """Turn 'Desktop\\...' style strings into full paths; scripts run elsewhere."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    lines = code.encode("utf-8").splitlines(keepends=True)
+    found = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Constant) and isinstance(n.value, str)
+             and n.lineno == n.end_lineno
+             and re.match(r"(?i)(desktop|documents|downloads)[\\/\t\n\r\f\v\a\b]", n.value)]
+    for node in sorted(found, key=lambda n: (n.lineno, n.col_offset), reverse=True):
+        line = lines[node.lineno - 1]
+        literal = line[node.col_offset:node.end_col_offset].decode("utf-8")
+        written = re.fullmatch(r"""[rR]?(['"])(.*)\1""", literal)
+        if not written:
+            continue
+        full = str(resolve_path(written.group(2).replace("\\\\", "\\")))
+        lines[node.lineno - 1] = (line[:node.col_offset] + repr(full).encode("utf-8")
+                                  + line[node.end_col_offset:])
+    return b"".join(lines).decode("utf-8")
+
+
 def run_code(code):
-    code = str(code)
+    code = localize_paths(str(code))
     if not code.strip():
         return {"error": "The script is empty."}
     CODE_DIR.mkdir(exist_ok=True)

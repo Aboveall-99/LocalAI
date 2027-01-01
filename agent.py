@@ -5,11 +5,14 @@ import argparse
 import ast
 import atexit
 import base64
+import builtins
+import contextlib
 import ctypes
 import difflib
 import fnmatch
 import hashlib
 import inspect
+import io
 import ipaddress
 import json
 import os
@@ -275,6 +278,28 @@ TOOL_GROUPS = {
         "run_command"),
 }
 ALWAYS = {"plan_task"}
+
+GOAL_STEP = ""          # the goal step being carried out, if any
+GOAL_CORE = {
+    "create_directory", "create_text_file", "write_text_file", "edit_file",
+    "read_text_file", "list_directory", "copy_file", "move_file", "run_code",
+    "run_command", "open_path", "open_app",
+}
+WEB_STEP = re.compile(r"\b(web|online|internet|news|latest|website|url)\b|https?://",
+                      re.IGNORECASE)
+
+
+def goal_tools(step):
+    """Everyday tools plus any group the step mentions. A step cannot plan again."""
+    wanted = set(GOAL_CORE)
+    for pattern, names in TOOL_GROUPS.values():
+        if re.search(rf"(?<!\w)(?:{pattern})(?!\w)", step, re.IGNORECASE):
+            wanted |= set(names.split())
+    if WEB_STEP.search(step):
+        wanted |= {"web_search", "read_web_page", "open_url"}
+    wanted -= ALWAYS
+    return [t for t in TOOLS if t["function"]["name"] in wanted]
+
 FALLBACK_TOOLS = {
     "get_system_info", "list_directory", "search_filesystem", "open_path",
     "run_command", "web_search", "read_web_page", "open_url", "list_apps",
@@ -283,6 +308,8 @@ FALLBACK_TOOLS = {
 
 def select_tools(messages):
     """Select a focused tool set, retaining context for short follow-up requests."""
+    if GOAL_STEP:
+        return goal_tools(GOAL_STEP)
     user_turns = [str(m.get("content", "")) for m in messages
                   if m["role"] == "user"]
     recent = user_turns[-1] if user_turns else ""
@@ -306,8 +333,9 @@ def select_tools(messages):
         return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
 
     # Writing and running a script gets one tool, so it is not squeezed into a command.
-    if (re.search(r"\b(?:write|create|make)\b.*\b(?:script|code)\b", recent, re.IGNORECASE)
-            and re.search(r"\brun\b", recent, re.IGNORECASE)):
+    latest = user_turns[-1] if user_turns else ""     # not an earlier request
+    if (re.search(r"\b(?:write|create|make)\b.*\b(?:script|code)\b", latest, re.IGNORECASE)
+            and re.search(r"\brun\b", latest, re.IGNORECASE)):
         return [t for t in TOOLS if t["function"]["name"] in {"run_code"} | ALWAYS]
 
     file_context = bool(re.search(
@@ -391,6 +419,8 @@ def select_tools(messages):
         wanted = {"remember_fact"}
     if wanted in ({"inspect_controls"}, {"remember_fact"}):
         return [t for t in TOOLS if t["function"]["name"] in wanted]
+    if continuation and re.match(r"\s*open\b", latest, re.IGNORECASE):
+        wanted = set(wanted) | {"open_path", "open_app"}
     if not wanted:
         wanted = FALLBACK_TOOLS
     return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
@@ -884,6 +914,8 @@ def process_message(messages):
          if message.get("role") == "user"),
         "",
     ).strip()
+    if GOAL_STEP:
+        user_text = ""          # a goal step picks its own tools; nothing is forced
     if requires_web_search(user_text):
         call = {"function": {
             "name": "web_search", "arguments": {"query": user_text}

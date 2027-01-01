@@ -64,7 +64,8 @@ def make_plan(goal):
          "repeat work from earlier conversation, assume setup tasks, or invent files. "
          "Create folders and files before using them. When creating a text file with "
          "initial content, create it with that content in one step; do not add a "
-         "separate write step. Every step must call a needed tool. Omit generic "
+         "separate write step. Every step must call a needed tool. Data that has to be generated or "
+         "calculated is one step using run_code, which writes the files itself. Omit generic "
          "ensure/confirm/final steps; include verification only when a read-only tool "
          "can perform it. Keep patterns such as *.txt exactly, as one move step each."},
     ]
@@ -82,14 +83,84 @@ def make_plan(goal):
         else:
             problem = plan_problem(goal, steps)
         if not problem:
-            return steps
+            return drop_filler(goal, steps)
         ask += [{"role": "assistant", "content": reply},
                 {"role": "user", "content": problem + " Reply with corrected JSON."}]
     raise ValueError(f"{problem} Try /goal again with simpler wording.")
 
 
+STEP_RETRIES = 2
+FILLER_STEP = re.compile(r"\s*(verify|check|ensure|confirm)\b", re.IGNORECASE)
+
+
+def failed_results(new_messages):
+    """Errors that no later call of the same tool put right."""
+    latest = {}
+    for message in new_messages:
+        if message["role"] == "tool":
+            name = message.get("tool_name")
+            if name in ("create_text_file", "write_text_file", "edit_file"):
+                name = "write"
+            latest[name] = message["content"]
+    return [content for content in latest.values() if '"error":' in content]
+
+
+def drop_filler(goal, steps):
+    """Remove closing "verify it worked" steps unless the goal asked for them."""
+    if re.search(r"\b(verify|check|ensure|confirm)\b", goal, re.IGNORECASE):
+        return steps
+    steps = [step for step in steps if not FILLER_STEP.match(step)] or steps
+    kept = []
+    for index, step in enumerate(steps):
+        empty = re.match(r"\s*create an? (?:empty )?(?:text )?file (?:called |named )?"
+                         r"['\"]?([\w-]+\.\w+)", step, re.IGNORECASE)
+        if empty and any("script" in later.lower() and empty.group(1) in later
+                         for later in steps[index + 1:]):
+            continue                          # the script creates this file itself
+        kept.append(step)
+    return kept
+
+
+def run_quietly(action):
+    """Run with the chatter hidden. Questions that need you are still shown."""
+    global input
+    real, hidden = sys.stdout, io.StringIO()
+
+    def ask(prompt=""):
+        shown = "\n".join(line for line in hidden.getvalue()[-3000:].splitlines()
+                          if not line.startswith("  > ")).strip("\n")
+        if shown:
+            real.write(shown + "\n")                   # what you are approving
+        hidden.seek(0)
+        hidden.truncate()
+        with contextlib.redirect_stdout(real):
+            return builtins.input(prompt)
+
+    had, previous = "input" in globals(), globals().get("input")
+    input = ask
+    try:
+        with contextlib.redirect_stdout(hidden):
+            action()
+    finally:
+        if had:
+            input = previous
+        else:
+            del globals()["input"]
+
+
+def script_output(new_messages):
+    """What the step's scripts printed."""
+    found = []
+    for message in new_messages:
+        if message["role"] == "tool" and message.get("tool_name") == "run_code":
+            match = re.search(r'"output":\s*("(?:[^"\\]|\\.)*")', message["content"])
+            if match:
+                found.append(json.loads(match.group(1)).strip())
+    return [text for text in found if text]
+
+
 def run_goal(goal, messages, saved_goal=None):
-    global IN_GOAL
+    global IN_GOAL, GOAL_STEP
     if saved_goal:
         steps = saved_goal["steps"]
         first_step = saved_goal["next_step"]
@@ -115,10 +186,11 @@ def run_goal(goal, messages, saved_goal=None):
         print("  This goal has no remaining steps.")
         return
 
-    print(f"\n  {'Resuming' if saved_goal else 'Plan for'}: {goal}")
-    for number, step in enumerate(steps, 1):
-        marker = "  [done]" if number <= first_step else ""
-        print(f"   {number}. {step}{marker}")
+    if saved_goal:
+        print("  Resuming...")
+    if not AUTONOMOUS:                       # you only need the plan to approve it
+        for number, step in enumerate(steps, 1):
+            print(f"   {number}. {step}")
     if not AUTONOMOUS and input(
             "\n  Run this plan? [y/N]: ").strip().lower() not in ("y", "yes"):
         if goal_id:
@@ -140,7 +212,7 @@ def run_goal(goal, messages, saved_goal=None):
                 local_state.set_goal_status(goal_id, "paused", "Goal time limit reached.")
                 break
             local_state.begin_goal_step(goal_id, index)
-            print(f"\n  === Step {number}/{len(steps)}: {step}")
+            GOAL_STEP = step
             recovery_note = (
                 "This step was active when the previous run stopped. Inspect the "
                 "current state before acting; do not repeat a change that already "
@@ -154,7 +226,7 @@ def run_goal(goal, messages, saved_goal=None):
                              "If it cannot be done, start your reply with FAILED."})
             trim_history(messages)
             start = len(messages)
-            process_message(messages)
+            run_quietly(lambda: process_message(messages))
 
             new = messages[start:]
             tool_results = [m["content"] for m in new if m["role"] == "tool"]
@@ -163,7 +235,6 @@ def run_goal(goal, messages, saved_goal=None):
                       if last["role"] == "assistant" else "")
             if (not tool_results and answer and not answer.upper().startswith("FAILED")
                     and not PLAN_REQUESTED):
-                print("  No tool ran; asking for an action or verification.")
                 messages.append({"role": "user", "content":
                                  f"The previous response did not use a tool, so this "
                                  f"step is not verified. For this same step: {step}\n"
@@ -172,28 +243,47 @@ def run_goal(goal, messages, saved_goal=None):
                                  "success without a successful tool result. If it "
                                  "cannot be done, start with FAILED."})
                 retry_start = len(messages)
-                process_message(messages)
+                run_quietly(lambda: process_message(messages))
                 retry = messages[retry_start:]
                 tool_results.extend(m["content"] for m in retry if m["role"] == "tool")
                 last = messages[-1]
                 answer = (last.get("content", "").strip()
                           if last["role"] == "assistant" else "")
+            # A failed action gets two more tries; only each tool's last result counts.
+            for _ in range(STEP_RETRIES):
+                failed = failed_results(messages[start:])
+                if not failed or any(DECLINED["error"] in r for r in failed):
+                    break
+                messages.append({"role": "user", "content":
+                                 f"That failed: {failed[-1][-600:]}\nFix the cause and "
+                                 f"call the tool again now, for this step: {step}"})
+                retry_start = len(messages)
+                run_quietly(lambda: process_message(messages))
+                tool_results.extend(m["content"] for m in messages[retry_start:]
+                                    if m["role"] == "tool")
+                last = messages[-1]
+                answer = (last.get("content", "").strip()
+                          if last["role"] == "assistant" else "")
             declined = any(DECLINED["error"] in result for result in tool_results)
-            broken = any('"error":' in result for result in tool_results)
-            if not tool_results:
-                print("  No tool ran for this step.")
+            broken = bool(failed_results(messages[start:]))
             if (not tool_results or declined or broken or not answer
                     or answer.upper().startswith("FAILED")):
                 reason = f"Stopped at step {number}; later steps were not run."
                 local_state.set_goal_status(goal_id, "paused", reason)
-                print(f"\n  {reason} Resume with /goal resume.")
+                print(f"  ✗ {step}")
+                errors = failed_results(messages[start:])
+                why = errors[-1][:300] if errors else answer[:300] or "No action was taken."
+                print(f"    {why}\n  {reason} Resume with /goal resume.")
                 break
             local_state.complete_goal_step(goal_id, index)
             done.append(f"step {number}: {answer[:300]}")
+            print(f"  ✓ {step}")
+            for text in script_output(messages[start:]):
+                print("    " + text.replace("\n", "\n    "))
         else:
             completed = True
             local_state.set_goal_status(goal_id, "completed")
-            print("\n  All steps ran. Check the results above.")
+            print("  ✓ All steps ran. Goal completed.")
     except KeyboardInterrupt:
         local_state.set_goal_status(goal_id, "paused", "Goal stopped by user.")
         print("\n  Goal stopped by you. Resume with /goal resume.")
@@ -203,6 +293,7 @@ def run_goal(goal, messages, saved_goal=None):
             if current and current["status"] == "running":
                 local_state.set_goal_status(goal_id, "paused", "Goal run interrupted.")
         IN_GOAL = False
+        GOAL_STEP = ""
 
 
 def resume_latest_goal(messages):

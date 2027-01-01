@@ -159,6 +159,11 @@ def write_text_file(path, content, overwrite=True):
             return {"error": "File too large to rewrite safely. Use edit_file."}
         if not overwrite:
             return {"error": "File already exists. Use write_text_file to replace it."}
+        if GOAL_STEP:
+            old = file_path.read_bytes().decode("utf-8", errors="replace").strip()
+            if "\n" in old and old.replace("\r", "") not in str(content).replace("\r", ""):
+                return {"error": "That would erase data in this file. Include every "
+                                 "existing line, or add to it with edit_file."}
         if not confirm(f"Overwrite this file?\n  {file_path}"):
             return DECLINED
         saved = backup(file_path)
