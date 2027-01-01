@@ -843,7 +843,7 @@ class ToolRoutingTests(unittest.TestCase):
             self.assertIn("declined", result["error"])
             self.assertEqual(path.read_bytes(), original_bytes)
 
-    def test_word_pdf_conversions_use_suite_fallbacks(self):
+    def test_docx_to_pdf_uses_libreoffice_and_rejects_pdf_to_docx(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             word_source = root / "report.docx"
@@ -854,15 +854,10 @@ class ToolRoutingTests(unittest.TestCase):
             pdf_writer = PdfWriter()
             pdf_writer.add_blank_page(width=200, height=200)
             pdf_writer.write(pdf_source)
-            word_formats = []
-
-            def fake_word_conversion(source, destination, output_format):
-                word_formats.append(output_format)
-                if output_format == "pdf":
-                    raise RuntimeError("Word is unavailable")
-                Document().save(destination)
+            libreoffice_calls = []
 
             def fake_libreoffice_conversion(source, destination, executable):
+                libreoffice_calls.append((source, destination, executable))
                 writer = PdfWriter()
                 writer.add_blank_page(width=200, height=200)
                 writer.write(destination)
@@ -870,29 +865,28 @@ class ToolRoutingTests(unittest.TestCase):
             with patch.object(agent.local_state, "STATE_DB_PATH",
                               root / "state.sqlite3"):
                 with patch.object(agent._paths, "BACKUP_DIR", root / "backups"):
-                    with patch.object(
-                            agent._files, "_run_word_conversion",
-                            side_effect=fake_word_conversion):
+                    with patch.object(agent._files, "_find_libreoffice",
+                                      return_value="soffice.exe"):
                         with patch.object(
-                                agent._files, "_find_libreoffice",
-                                return_value="soffice.exe"):
-                            with patch.object(
-                                    agent._files, "_run_libreoffice_pdf_conversion",
-                                    side_effect=fake_libreoffice_conversion):
-                                pdf_result = agent.convert_document(
-                                    str(word_source), str(pdf_output)
-                                )
-                        word_result = agent.convert_document(
-                            str(pdf_source), str(word_output)
-                        )
+                                agent._files, "_run_libreoffice_pdf_conversion",
+                                side_effect=fake_libreoffice_conversion):
+                            pdf_result = agent.convert_document(
+                                str(word_source), str(pdf_output)
+                            )
+                            word_result = agent.convert_document(
+                                str(pdf_source), str(word_output)
+                            )
 
             self.assertTrue(pdf_result["success"])
-            self.assertTrue(word_result["success"])
-            self.assertEqual(word_formats, ["pdf", "docx"])
+            self.assertEqual(len(libreoffice_calls), 1)
+            self.assertEqual(libreoffice_calls[0][0], word_source)
+            self.assertEqual(libreoffice_calls[0][2], "soffice.exe")
             self.assertEqual(len(PdfReader(pdf_output).pages), 1)
-            self.assertEqual(len(Document(word_output).sections), 1)
+            self.assertIn("Supported conversions", word_result["error"])
+            self.assertFalse(word_output.exists())
+            self.assertFalse(hasattr(agent._files, "_run_word_conversion"))
 
-    def test_word_pdf_conversion_reports_missing_office_suite(self):
+    def test_docx_to_pdf_requires_libreoffice_and_pdf_to_docx_is_unsupported(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "report.docx"
@@ -902,25 +896,16 @@ class ToolRoutingTests(unittest.TestCase):
             writer = PdfWriter()
             writer.add_blank_page(width=200, height=200)
             writer.write(pdf_source)
-            with patch.object(agent._files, "_run_word_conversion",
-                              side_effect=RuntimeError("Word is unavailable")):
-                with patch.object(agent._files, "_find_libreoffice",
-                                  return_value=None):
-                    result = agent.convert_document(
-                        str(source), str(destination)
-                    )
-            with patch.object(agent._files, "_run_word_conversion",
-                              side_effect=RuntimeError("Word is unavailable")):
+            with patch.object(agent._files, "_find_libreoffice",
+                              return_value=None):
+                result = agent.convert_document(str(source), str(destination))
                 result_pdf_to_word = agent.convert_document(
                     str(pdf_source), str(root / "editable.docx")
                 )
 
-            self.assertIn("Install Microsoft Word or LibreOffice", result["error"])
+            self.assertIn("Install LibreOffice", result["error"])
             self.assertFalse(destination.exists())
-            self.assertIn(
-                "PDF-to-DOCX conversion requires Microsoft Word",
-                result_pdf_to_word["error"],
-            )
+            self.assertIn("Supported conversions", result_pdf_to_word["error"])
 
     def test_convert_document_resolves_bare_source_to_saved_artifact(self):
         with tempfile.TemporaryDirectory() as temporary:

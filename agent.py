@@ -797,14 +797,13 @@ TOOLS = [
     tool("write_pdf_document",
          "Create a new PDF from page-oriented text. Supply one non-empty string "
          "per requested page; the result is checked to contain exactly that many "
-         "pages. Uses Microsoft Word or LibreOffice.",
+         "pages. Uses LibreOffice.",
          "path pages", path=S, pages=A),
     tool("convert_document",
          "Convert existing files. A bare source filename uses a unique existing "
-         "saved-file match when available. Convert DOC/DOCX to PDF using Word or "
-         "LibreOffice, PDF to DOCX using "
-         "Microsoft Word, PDF/DOCX to TXT, TXT to DOCX, and XLSX/CSV in either "
-         "direction. Office-suite conversions require the relevant suite installed.",
+         "saved-file match when available. Convert DOC/DOCX to PDF using "
+         "LibreOffice, PDF/DOCX to TXT, TXT to DOCX, and XLSX/CSV in either "
+         "direction. PDF-to-DOCX conversion is not supported.",
          "source destination", source=S, destination=S, sheet=S),
     tool("run_code", "Write a Python script, run it and show the output. Use for any "
         "request to write and run code. The output is already shown to the user, "
