@@ -4,13 +4,20 @@
 
 import csv
 import json
+import math
 import os
 import platform
 import re
 import shutil
 import struct
+import tempfile
 import zipfile
 from pathlib import Path
+
+from docx import Document
+from openpyxl import Workbook, load_workbook
+from openpyxl.utils.cell import coordinate_to_tuple
+from pypdf import PdfReader, PdfWriter
 
 def get_system_info():
     disk = shutil.disk_usage(Path.home().anchor)
@@ -806,4 +813,439 @@ def extract_zip(archive_path, destination):
             f"Extracted {source} into {root}", directory_actions + file_actions
         )
     return {"success": True, "destination": str(root)}
+
+
+def _write_document_output(destination, writer):
+    """Atomically write a supported document and register its undo action."""
+    target = resolve_path(destination)
+    if target.is_dir():
+        return {"error": "The destination is a folder."}
+    if is_system(target):
+        return {"error": f"Refusing to change a system file: {target}"}
+    if target.exists() and not target.is_file():
+        return {"error": f"The destination is not a file: {target}"}
+    if target.exists() and not confirm(f"Overwrite this document?\n  {target}"):
+        return DECLINED
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{target.stem}.", suffix=target.suffix, dir=target.parent
+    )
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+    try:
+        writer(temporary)
+        saved = backup(target) if target.exists() else None
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+    action = (
+        {"op": "restore_copy", "path": str(target), "backup": saved,
+         "signature": _path_signature(target)}
+        if saved else
+        {"op": "remove", "path": str(target),
+         "signature": _path_signature(target)}
+    )
+    _record_file_undo(f"Wrote {target}", [action])
+    return {"success": True, "path": str(target), "backup": saved}
+
+
+def _pdf_reader(path):
+    reader = PdfReader(str(path), strict=False)
+    if reader.is_encrypted:
+        raise ValueError(f"Encrypted PDFs are not supported: {path}")
+    return reader
+
+
+def read_pdf(path, start_page=1, max_pages=20, max_chars=12000):
+    """Read PDF metadata and bounded extracted text from one-based pages."""
+    file_path = resolve_path(path)
+    if file_path.suffix.lower() != ".pdf":
+        return {"error": "The source must be a .pdf file."}
+    if not file_path.is_file():
+        return {"error": f"Not an existing PDF file: {file_path}"}
+
+    reader = _pdf_reader(file_path)
+    page_count = len(reader.pages)
+    start = max(1, int(start_page))
+    limit = max(1, min(int(max_pages), 100))
+    if start > page_count:
+        return {"error": f"Start page {start} exceeds the {page_count}-page PDF."}
+
+    global FILE_TAINTED
+    FILE_TAINTED = True
+    end = min(page_count, start + limit - 1)
+    text = []
+    for page_number in range(start - 1, end):
+        extracted = reader.pages[page_number].extract_text() or ""
+        text.append(f"[Page {page_number + 1}]\n{extracted}")
+    content = "\n\n".join(text)
+    char_limit = max(1, min(int(max_chars), 30000))
+    metadata = reader.metadata
+    return {
+        "path": str(file_path),
+        "page_count": page_count,
+        "start_page": start,
+        "end_page": end,
+        "truncated": len(content) > char_limit or end < page_count,
+        "metadata": {
+            key: str(value) for key, value in (
+                ("title", metadata.title if metadata else None),
+                ("author", metadata.author if metadata else None),
+                ("subject", metadata.subject if metadata else None),
+            ) if value
+        },
+        "text": content[:char_limit],
+    }
+
+
+def merge_pdf_files(sources, destination):
+    """Merge two or more PDFs in the given order into a new PDF."""
+    if isinstance(sources, str):
+        sources = [sources]
+    if not isinstance(sources, (list, tuple)) or len(sources) < 2:
+        return {"error": "Provide at least two PDF source paths."}
+
+    paths = [resolve_path(source) for source in sources]
+    target = resolve_path(destination)
+    if target.suffix.lower() != ".pdf":
+        return {"error": "The destination must have a .pdf extension."}
+    if any(path == target for path in paths):
+        return {"error": "The destination cannot also be a source PDF."}
+
+    writer = PdfWriter()
+    for path in paths:
+        if path.suffix.lower() != ".pdf" or not path.is_file():
+            return {"error": f"Not an existing PDF file: {path}"}
+        writer.append(_pdf_reader(path))
+    page_count = len(writer.pages)
+    result = _write_document_output(target, writer.write)
+    if result.get("success"):
+        result.update({"source_count": len(paths), "page_count": page_count})
+    return result
+
+
+def extract_pdf_pages(source, pages, destination):
+    """Copy selected one-based pages from a PDF into a new PDF."""
+    file_path = resolve_path(source)
+    target = resolve_path(destination)
+    if file_path.suffix.lower() != ".pdf" or not file_path.is_file():
+        return {"error": f"Not an existing PDF file: {file_path}"}
+    if target.suffix.lower() != ".pdf":
+        return {"error": "The destination must have a .pdf extension."}
+    if target == file_path:
+        return {"error": "The destination cannot overwrite the source PDF."}
+    if not isinstance(pages, (list, tuple)) or not pages:
+        return {"error": "Provide one or more one-based page numbers."}
+    if any(isinstance(page, bool) or not isinstance(page, int) for page in pages):
+        return {"error": "Page numbers must be integers."}
+
+    reader = _pdf_reader(file_path)
+    page_count = len(reader.pages)
+    if any(page < 1 or page > page_count for page in pages):
+        return {"error": f"Page numbers must be between 1 and {page_count}."}
+    writer = PdfWriter()
+    for page in pages:
+        writer.add_page(reader.pages[page - 1])
+    result = _write_document_output(target, writer.write)
+    if result.get("success"):
+        result.update({"page_count": len(pages), "pages": list(pages)})
+    return result
+
+
+def read_excel_workbook(path, sheet="", start_row=1, max_rows=50,
+                        max_columns=20):
+    """Read a bounded range and workbook summary from an XLSX/XLSM file."""
+    file_path = resolve_path(path)
+    if file_path.suffix.lower() not in {".xlsx", ".xlsm"}:
+        return {"error": "Only .xlsx and .xlsm workbooks are supported."}
+    if not file_path.is_file():
+        return {"error": f"Not an existing workbook: {file_path}"}
+    workbook = load_workbook(
+        file_path, read_only=True, data_only=False,
+        keep_vba=file_path.suffix.lower() == ".xlsm",
+    )
+    try:
+        if not workbook.sheetnames:
+            return {"error": "The workbook has no worksheets."}
+        selected = str(sheet).strip() or workbook.active.title
+        if selected not in workbook.sheetnames:
+            return {
+                "error": f"Worksheet not found: {selected}",
+                "sheets": workbook.sheetnames,
+            }
+        worksheet = workbook[selected]
+        start = max(1, int(start_row))
+        row_limit = max(1, min(int(max_rows), 200))
+        column_limit = max(1, min(int(max_columns), 50))
+        sheet_max_row = worksheet.max_row or 0
+        sheet_max_column = worksheet.max_column or 0
+
+        def json_value(value):
+            return value.isoformat() if hasattr(value, "isoformat") else value
+
+        rows = []
+        if sheet_max_row >= start and sheet_max_column:
+            rows = [
+                [json_value(value) for value in row]
+                for row in worksheet.iter_rows(
+                    min_row=start,
+                    max_row=min(sheet_max_row, start + row_limit - 1),
+                    max_col=min(sheet_max_column, column_limit),
+                    values_only=True,
+                )
+            ]
+        global FILE_TAINTED
+        FILE_TAINTED = True
+        return {
+            "path": str(file_path),
+            "sheets": workbook.sheetnames,
+            "sheet": selected,
+            "max_row": sheet_max_row,
+            "max_column": sheet_max_column,
+            "start_row": start,
+            "rows": rows,
+            "truncated": start + len(rows) - 1 < sheet_max_row,
+        }
+    finally:
+        workbook.close()
+
+
+def write_excel_workbook(path, sheet, rows, start_cell="A1"):
+    """Create or update a bounded cell range in an XLSX workbook."""
+    file_path = resolve_path(path)
+    if file_path.suffix.lower() != ".xlsx":
+        return {"error": "The destination must have a .xlsx extension."}
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return {"error": "Provide one or more rows of cell values."}
+    if any(not isinstance(row, (list, tuple)) or not row for row in rows):
+        return {"error": "Each spreadsheet row must contain at least one cell."}
+    if sum(len(row) for row in rows) > 10000:
+        return {"error": "A single write is limited to 10,000 cells."}
+    if any(
+        value is not None and not isinstance(value, (str, int, float, bool))
+        for row in rows for value in row
+    ):
+        return {"error": "Cell values must be strings, numbers, booleans, or null."}
+    if any(isinstance(value, float) and not math.isfinite(value)
+           for row in rows for value in row):
+        return {"error": "Cell numbers must be finite."}
+
+    sheet_name = str(sheet).strip()
+    if (not sheet_name or len(sheet_name) > 31
+            or any(character in sheet_name for character in "[]:*?/\\")
+            or sheet_name.startswith("'") or sheet_name.endswith("'")):
+        return {"error": "The worksheet name is invalid (use 1-31 valid characters)."}
+    try:
+        start_row, start_column = coordinate_to_tuple(str(start_cell).upper())
+    except (TypeError, ValueError):
+        return {"error": "start_cell must be a valid Excel cell such as A1."}
+    row_count = len(rows)
+    column_count = max(len(row) for row in rows)
+    if (start_row + row_count - 1 > 1048576
+            or start_column + column_count - 1 > 16384):
+        return {"error": "The requested cell range exceeds Excel worksheet limits."}
+
+    workbook = (
+        load_workbook(file_path)
+        if file_path.is_file()
+        else Workbook()
+    )
+    try:
+        if sheet_name in workbook.sheetnames:
+            worksheet = workbook[sheet_name]
+        else:
+            worksheet = workbook.create_sheet(sheet_name)
+            if len(workbook.sheetnames) == 1 and workbook.active.max_row == 1 \
+                    and workbook.active.max_column == 1 \
+                    and workbook.active["A1"].value is None:
+                workbook.remove(workbook.active)
+                worksheet = workbook.create_sheet(sheet_name)
+
+        for row_index, row in enumerate(rows):
+            for column_index, value in enumerate(row):
+                cell = worksheet.cell(
+                    row=start_row + row_index,
+                    column=start_column + column_index,
+                )
+                cell.value = value
+                if isinstance(value, str):
+                    cell.data_type = "s"
+    except (AttributeError, ValueError) as error:
+        workbook.close()
+        return {"error": f"Could not update worksheet: {error}"}
+
+    try:
+        result = _write_document_output(file_path, workbook.save)
+    finally:
+        workbook.close()
+    if result.get("success"):
+        last_column = start_column + column_count - 1
+        last_column_name = ""
+        while last_column:
+            last_column, remainder = divmod(last_column - 1, 26)
+            last_column_name = chr(65 + remainder) + last_column_name
+        result.update({
+            "sheet": sheet_name,
+            "start_cell": str(start_cell).upper(),
+            "end_cell": f"{last_column_name}{start_row + row_count - 1}",
+            "cells_written": sum(len(row) for row in rows),
+        })
+    return result
+
+
+def _word_document_text(document):
+    parts = [paragraph.text for paragraph in document.paragraphs]
+    for table in document.tables:
+        parts.extend(
+            "\t".join(cell.text for cell in row.cells)
+            for row in table.rows
+        )
+    return "\n".join(part for part in parts if part)
+
+
+def read_word_document(path, max_chars=12000):
+    """Read bounded paragraph and table text from a modern DOCX document."""
+    file_path = resolve_path(path)
+    if file_path.suffix.lower() != ".docx":
+        return {"error": "Only modern .docx documents are supported."}
+    if not file_path.is_file():
+        return {"error": f"Not an existing Word document: {file_path}"}
+    document = Document(file_path)
+    text = _word_document_text(document)
+    char_limit = max(1, min(int(max_chars), 30000))
+    global FILE_TAINTED
+    FILE_TAINTED = True
+    return {
+        "path": str(file_path),
+        "paragraph_count": len(document.paragraphs),
+        "table_count": len(document.tables),
+        "truncated": len(text) > char_limit,
+        "text": text[:char_limit],
+    }
+
+
+def write_word_document(path, content):
+    """Create or replace a DOCX document from plain text paragraphs."""
+    file_path = resolve_path(path)
+    if file_path.suffix.lower() != ".docx":
+        return {"error": "The destination must have a .docx extension."}
+    if not isinstance(content, str):
+        return {"error": "Document content must be text."}
+    document = Document()
+    document.add_paragraph(content)
+    result = _write_document_output(file_path, document.save)
+    if result.get("success"):
+        result["paragraph_count"] = len(document.paragraphs)
+    return result
+
+
+def convert_document(source, destination, sheet=""):
+    """Convert supported PDF, DOCX, XLSX, CSV, and TXT pairs."""
+    source_path = resolve_path(source)
+    target = resolve_path(destination)
+    if not source_path.is_file():
+        return {"error": f"Source file does not exist: {source_path}"}
+    global FILE_TAINTED
+    FILE_TAINTED = True
+    if source_path == target:
+        return {"error": "Source and destination are the same file."}
+    source_ext, target_ext = (
+        source_path.suffix.lower(), target.suffix.lower()
+    )
+    supported = {
+        (".pdf", ".txt"), (".docx", ".txt"), (".txt", ".docx"),
+        (".xlsx", ".csv"), (".csv", ".xlsx"),
+    }
+    if (source_ext, target_ext) not in supported:
+        return {
+            "error": "Supported conversions: PDF/DOCX to TXT, TXT to DOCX, "
+                     "and XLSX to CSV or CSV to XLSX."
+        }
+
+    if (source_ext, target_ext) == (".pdf", ".txt"):
+        reader = _pdf_reader(source_path)
+        content = "\n\n".join(
+            page.extract_text() or "" for page in reader.pages
+        )
+        if len(content) > 1_000_000:
+            return {"error": "Extracted text exceeds the 1,000,000-character limit."}
+        result = _write_document_output(
+            target, lambda temporary: temporary.write_text(
+                content, encoding="utf-8", newline=""
+            )
+        )
+    elif (source_ext, target_ext) == (".docx", ".txt"):
+        content = _word_document_text(Document(source_path))
+        if len(content) > 1_000_000:
+            return {"error": "Extracted text exceeds the 1,000,000-character limit."}
+        result = _write_document_output(
+            target, lambda temporary: temporary.write_text(
+                content, encoding="utf-8", newline=""
+            )
+        )
+    elif (source_ext, target_ext) == (".txt", ".docx"):
+        content = source_path.read_text(encoding="utf-8-sig")
+        document = Document()
+        document.add_paragraph(content)
+        result = _write_document_output(target, document.save)
+    elif (source_ext, target_ext) == (".xlsx", ".csv"):
+        workbook = load_workbook(source_path, read_only=True, data_only=False)
+        try:
+            selected = str(sheet).strip() or workbook.active.title
+            if selected not in workbook.sheetnames:
+                return {
+                    "error": f"Worksheet not found: {selected}",
+                    "sheets": workbook.sheetnames,
+                }
+            worksheet = workbook[selected]
+
+            def write_csv(temporary):
+                with temporary.open("w", encoding="utf-8-sig", newline="") as output:
+                    writer = csv.writer(output)
+                    for index, row in enumerate(worksheet.iter_rows(values_only=True)):
+                        if index >= 10000:
+                            raise ValueError(
+                                "Conversion is limited to 10,000 spreadsheet rows."
+                            )
+                        writer.writerow([
+                            value.isoformat()
+                            if hasattr(value, "isoformat") else
+                            "" if value is None else value
+                            for value in row
+                        ])
+
+            result = _write_document_output(target, write_csv)
+        finally:
+            workbook.close()
+    else:
+        try:
+            with source_path.open(encoding="utf-8-sig", newline="") as source_file:
+                rows = list(csv.reader(source_file))
+        except (UnicodeError, csv.Error) as error:
+            return {"error": f"Could not read CSV source: {error}"}
+        if len(rows) > 10000 or sum(map(len, rows)) > 10000:
+            return {"error": "CSV conversion is limited to 10,000 cells."}
+        if not rows:
+            rows = [[""]]
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = "Sheet1"
+        for row_index, row in enumerate(rows, start=1):
+            for column_index, value in enumerate(row, start=1):
+                cell = worksheet.cell(row=row_index, column=column_index)
+                cell.value = value
+                cell.data_type = "s"
+        result = _write_document_output(target, workbook.save)
+        workbook.close()
+
+    if result.get("success"):
+        result.update({
+            "source": str(source_path),
+            "from_format": source_ext.lstrip(".").upper(),
+            "to_format": target_ext.lstrip(".").upper(),
+        })
+    return result
 

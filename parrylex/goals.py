@@ -11,6 +11,14 @@ import time
 import zipfile
 from pathlib import Path
 
+from docx import Document
+from docx.opc.exceptions import PackageNotFoundError
+from openpyxl import load_workbook
+from openpyxl.utils.cell import coordinate_to_tuple
+from openpyxl.utils.exceptions import InvalidFileException
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
+
 IN_GOAL = False
 MAX_PLAN_STEPS = 8
 GOAL_TIME_LIMIT = 600      # seconds
@@ -44,7 +52,7 @@ def plan_problem(goal, steps, context=""):
 PLAN_REQUESTED = False       # set when the model asks for a plan
 
 CHANGE_WORDS = (r"create|make|move|copy|rename|delete|remove|zip|extract|"
-                r"organi[sz]e|sort|put|write")
+                r"convert|merge|split|organi[sz]e|sort|put|write")
 ACTION_WORDS = CHANGE_WORDS + r"|open|type|close|search|find|save|take|read"
 
 
@@ -297,9 +305,13 @@ GOAL_FILE_MUTATIONS = {
     "create_directory", "create_text_file", "write_text_file", "edit_file",
     "create_placeholder_png", "append_csv_row", "delete_file",
     "delete_directory", "copy_file", "move_file", "rename_file",
-    "create_zip", "extract_zip",
+    "create_zip", "extract_zip", "merge_pdf_files", "extract_pdf_pages",
+    "write_excel_workbook", "write_word_document", "convert_document",
 }
-GOAL_WRITE_TOOLS = {"create_text_file", "write_text_file", "edit_file"}
+GOAL_WRITE_TOOLS = {
+    "create_text_file", "write_text_file", "edit_file",
+    "write_excel_workbook", "write_word_document",
+}
 
 
 def goal_tool_outcomes(messages):
@@ -386,6 +398,11 @@ def goal_outcome_problem(messages):
             "rename_file": ("new_path",),
             "create_zip": ("archive",),
             "extract_zip": ("destination",),
+            "merge_pdf_files": ("path",),
+            "extract_pdf_pages": ("path",),
+            "write_excel_workbook": ("path",),
+            "write_word_document": ("path",),
+            "convert_document": ("path",),
         }
         path_value = next(
             (result.get(field) for field in fields[name]
@@ -411,6 +428,15 @@ def goal_outcome_problem(messages):
             elif name == "create_zip":
                 if not path.is_file() or not zipfile.is_zipfile(path):
                     return f"The resulting ZIP archive is missing or invalid: {path}"
+            elif name in {"merge_pdf_files", "extract_pdf_pages"}:
+                if not path.is_file():
+                    return f"The resulting PDF is missing: {path}"
+                reader = PdfReader(path, strict=False)
+                if reader.is_encrypted:
+                    return f"The resulting PDF is encrypted: {path}"
+                expected_pages = result.get("page_count")
+                if expected_pages is not None and len(reader.pages) != expected_pages:
+                    return f"The resulting PDF has an unexpected page count: {path}"
             elif name == "extract_zip":
                 if not path.is_dir():
                     return f"The extraction folder is missing: {path}"
@@ -447,6 +473,48 @@ def goal_outcome_problem(messages):
                 expected = [str(value) for value in values]
                 if expected not in rows[1:]:
                     return f"The requested CSV row is missing: {path}"
+            elif name == "write_excel_workbook":
+                workbook = load_workbook(path, read_only=True, data_only=False)
+                try:
+                    sheet = str(arguments.get("sheet", ""))
+                    if sheet not in workbook.sheetnames:
+                        return f"The requested worksheet is missing: {sheet}"
+                    worksheet = workbook[sheet]
+                    start_row, start_column = coordinate_to_tuple(
+                        str(arguments.get("start_cell", "A1"))
+                    )
+                    for row_index, row in enumerate(arguments.get("rows", [])):
+                        for column_index, expected in enumerate(row):
+                            actual = worksheet.cell(
+                                start_row + row_index, start_column + column_index
+                            ).value
+                            if actual != expected:
+                                return (
+                                    f"The requested workbook cells do not match: "
+                                    f"{path}"
+                                )
+                finally:
+                    workbook.close()
+            elif name == "write_word_document":
+                actual = "\n".join(
+                    paragraph.text for paragraph in Document(path).paragraphs
+                )
+                if actual != arguments.get("content", ""):
+                    return f"The requested document contents do not match: {path}"
+            elif name == "convert_document":
+                extension = path.suffix.lower()
+                if extension == ".pdf":
+                    reader = PdfReader(path, strict=False)
+                    if reader.is_encrypted:
+                        return f"The converted PDF is encrypted: {path}"
+                elif extension == ".xlsx":
+                    workbook = load_workbook(path, read_only=True)
+                    workbook.close()
+                elif extension == ".docx":
+                    Document(path)
+                elif extension == ".csv":
+                    with path.open(encoding="utf-8-sig", newline="") as source:
+                        list(csv.reader(source))
             elif name == "move_file":
                 source_value = arguments.get("source")
                 if source_value:
@@ -459,7 +527,8 @@ def goal_outcome_problem(messages):
                     return f"The renamed source still exists: {source_value}"
         except (
             OSError, UnicodeError, ValueError, TypeError, csv.Error,
-            zipfile.BadZipFile,
+            zipfile.BadZipFile, InvalidFileException, PdfReadError,
+            PackageNotFoundError,
         ) as error:
             return f"Could not verify {name} output: {error}"
     return ""

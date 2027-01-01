@@ -15,7 +15,7 @@ Parrylex is a tool-calling AI agent that runs its language model **on your own P
 
 | Area | What it can do |
 |---|---|
-| 📁 Files | Search, read, create, move, delete, ZIP and measure folder sizes |
+| 📁 Files | Search, read, create, move, delete, ZIP and measure folder sizes; inspect and edit PDFs, Excel workbooks and Word documents |
 | 💻 Shell | Run PowerShell and CMD commands after confirmation |
 | 🚀 Apps | Discover Start-menu apps and shortcuts, then list, open and close applications |
 | 📊 Resources | Check CPU, RAM, disk and VRAM, and end processes |
@@ -81,6 +81,13 @@ The code is set to a custom model, `qwen3-8b-tuned`. Unless you have that model,
 ```python
 MODEL = "qwen3:8b"
 ```
+
+PDF and Office support uses `pypdf`, `openpyxl` and `python-docx`, installed by
+`requirements.txt`. Parrylex can inspect/merge PDFs and extract selected pages;
+read and update `.xlsx` workbooks; read and write plain-text `.docx` documents;
+and convert PDF/DOCX to TXT, TXT to DOCX, and XLSX/CSV in either direction.
+Scanned PDF OCR, legacy `.doc`/`.xls`, Office layout preservation, and PDF export
+from Office documents are not supported. Document writes are backed up for undo.
 
 Then run it:
 

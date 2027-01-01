@@ -63,9 +63,10 @@ LARGEST_TIME_LIMIT = 180    # seconds
 COMMAND_TIME_LIMIT = 120    # seconds
 CONFIRM_DESTRUCTIVE = True  # ask y/N before deleting or overwriting
 BINARY_FILE_EXTENSIONS = {
-    ".7z", ".avi", ".bmp", ".dll", ".docx", ".exe", ".gif", ".ico",
-    ".jpeg", ".jpg", ".msi", ".mp3", ".mp4", ".pdf", ".png", ".pptx",
-    ".rar", ".tif", ".tiff", ".wav", ".webp", ".xlsx", ".zip",
+    ".7z", ".avi", ".bmp", ".dll", ".doc", ".docx", ".exe", ".gif",
+    ".ico", ".jpeg", ".jpg", ".msi", ".mp3", ".mp4", ".pdf", ".png",
+    ".ppt", ".pptx", ".rar", ".tif", ".tiff", ".wav", ".webp",
+    ".xls", ".xlsx", ".zip",
 }
 
 # Trusted mode: when True, safe commands skip confirmation
@@ -228,14 +229,19 @@ TOOL_GROUPS = {
     "file_search": (
         r"contents?|read|metadata|largest|"
         r"biggest|sizes?|size|scan|tree|files?|director\w*|folders?|desktop|"
-        r"documents?|downloads?|recycle|trash|bin|paths?|\w+\.\w{2,4}",
+        r"documents?|downloads?|recycle|trash|bin|paths?|pdf|excel|spreadsheet|"
+        r"workbook|word|docx?|\bdoc\b|xlsx?|xlsm|\w+\.\w{2,4}",
         "list_directory read_text_file file_metadata search_filesystem recursive_scan "
         "largest_files folder_sizes open_path"),
     "file_create": (
         r"create|make|write|save|edit|change|replace|add|append|row|zip|archive|"
-        r"extract\w*|unzip",
+        r"extract\w*|unzip|merge|split|convert",
         "create_directory create_text_file create_placeholder_png write_text_file "
-        "edit_file append_csv_row create_zip extract_zip"),
+        "edit_file append_csv_row create_zip extract_zip merge_pdf_files "
+        "extract_pdf_pages write_excel_workbook write_word_document convert_document"),
+    "documents": (
+        r"pdf|excel|spreadsheet|workbook|word|docx?|\bdoc\b|xlsx?|xlsm|convert",
+        "read_pdf read_excel_workbook read_word_document convert_document"),
     "file_manage": (
         r"delete|remove|copy|move|rename|bulk|recycle|trash|bin|undo",
         "delete_directory delete_file copy_file move_file rename_file bulk_operation "
@@ -420,8 +426,10 @@ def select_tools(messages):
 
     file_context = bool(re.search(
         r"\b(?:files?|folders?|directories?|documents?|downloads?|desktop|"
-        r"zip|archives?|paths?|recycle|trash|bin|csv|tsv|xlsx?|"
-        r"spreadsheet|workbook|dataset|table)\b|[A-Z]:[\\/]|\\\\|"
+        r"zip|archives?|paths?|recycle|trash|bin|csv|tsv|xlsx?|xlsm|pdf|"
+        r"spreadsheet|workbook|excel|word|docx?|\bdoc\b|document|convert|"
+        r"dataset|table)\b|"
+        r"[A-Z]:[\\/]|\\\\|"
         r"\w+\.\w{2,4}",
         recent, re.IGNORECASE,
     ))
@@ -602,6 +610,9 @@ FUNCTIONS = {f.__name__: f for f in (
     edit_file, delete_file,
     spell_check, copy_file, move_file, rename_file, file_metadata,
     search_filesystem, recursive_scan, bulk_operation, create_zip, extract_zip,
+    read_pdf, merge_pdf_files, extract_pdf_pages,
+    read_excel_workbook, write_excel_workbook,
+    read_word_document, write_word_document, convert_document,
     run_command, run_code, largest_files, list_apps, open_app, close_app,
     system_usage, top_processes, process_details, end_process,
     gpu_usage, set_volume, set_brightness, power_action,
@@ -747,6 +758,41 @@ TOOLS = [
          source=S, destination=S),
     tool("extract_zip", "Extract an existing valid ZIP archive.", "archive_path destination",
          archive_path=S, destination=S),
+    tool("read_pdf",
+         "Read PDF metadata and bounded text from one-based pages. Scanned pages "
+         "may need OCR; this tool does not perform OCR.",
+         "path", path=S, start_page=I, max_pages=I, max_chars=I),
+    tool("merge_pdf_files",
+         "Merge two or more existing PDFs in the given order into a new .pdf file.",
+         "sources destination", sources=A, destination=S),
+    tool("extract_pdf_pages",
+         "Copy selected one-based page numbers from a PDF into a new .pdf file.",
+         "source pages destination", source=S,
+         pages={"type": "array", "items": I}, destination=S),
+    tool("read_excel_workbook",
+         "Read workbook sheet names and a bounded cell range from .xlsx or .xlsm. "
+         "Formulas are returned as formulas, not calculated values.",
+         "path", path=S, sheet=S, start_row=I, max_rows=I, max_columns=I),
+    tool("write_excel_workbook",
+         "Create or update a cell range in an .xlsx workbook. String cells are "
+         "written as text, not executable spreadsheet formulas.",
+         "path sheet rows", path=S, sheet=S,
+         rows={"type": "array", "items": {
+             "type": "array", "items": {
+                 "type": ["string", "number", "integer", "boolean", "null"]
+             },
+         }},
+         start_cell=S),
+    tool("read_word_document",
+         "Read bounded paragraph and table text from a modern .docx document.",
+         "path", path=S, max_chars=I),
+    tool("write_word_document",
+         "Create or replace a modern .docx document from plain text.",
+         "path content", path=S, content=S),
+    tool("convert_document",
+         "Convert PDF or DOCX to TXT, TXT to DOCX, XLSX to CSV, or CSV to XLSX. "
+         "XLSX export uses one selected worksheet.",
+         "source destination", source=S, destination=S, sheet=S),
     tool("run_code", "Write a Python script, run it and show the output. Use for any "
         "request to write and run code. The output is already shown to the user, "
         "so do not repeat it. It runs inside the ParrylexWorkspace folder, so use bare "
@@ -788,6 +834,14 @@ TOOL_ACTION_LABELS = {
     "open_url": "Open web page",
     "create_zip": "Create archive",
     "extract_zip": "Extract archive",
+    "read_pdf": "Read PDF",
+    "merge_pdf_files": "Merge PDFs",
+    "extract_pdf_pages": "Extract PDF pages",
+    "read_excel_workbook": "Read workbook",
+    "write_excel_workbook": "Update workbook",
+    "read_word_document": "Read Word document",
+    "write_word_document": "Write Word document",
+    "convert_document": "Convert document",
     "run_code": "Run calculation",
     "run_command": "Run command",
     "inspect_controls": "Inspect window",
@@ -882,6 +936,11 @@ def execute_tool(name, arguments):
             "edit_file": (("path", "file"),),
             "append_csv_row": (("path", "file"),),
             "create_placeholder_png": (("path", "file"),),
+            "merge_pdf_files": (("path", "file"),),
+            "extract_pdf_pages": (("path", "file"),),
+            "write_excel_workbook": (("path", "file"),),
+            "write_word_document": (("path", "file"),),
+            "convert_document": (("path", "file"),),
             "copy_file": (("destination", "file"),),
             "move_file": (("destination", "file"),),
             "rename_file": (("new_path", "file"),),

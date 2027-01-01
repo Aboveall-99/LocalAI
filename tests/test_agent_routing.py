@@ -12,6 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import agent
+from docx import Document
+from openpyxl import load_workbook
+from pypdf import PdfReader, PdfWriter
 
 
 def selected_tools(request):
@@ -408,6 +411,135 @@ class ToolRoutingTests(unittest.TestCase):
             "Create a new CSV spreadsheet for the volunteer roster."
         ))
 
+    def test_document_file_requests_route_to_format_specific_tools(self):
+        self.assertIn(
+            "read_pdf", selected_tools("Read the text from report.pdf")
+        )
+        self.assertIn(
+            "read_excel_workbook",
+            selected_tools("Show the sheets in budget.xlsx"),
+        )
+        self.assertIn(
+            "read_excel_workbook",
+            selected_tools("Read sales.xlsm"),
+        )
+        self.assertIn(
+            "read_word_document",
+            selected_tools("Read the contents of meeting.docx"),
+        )
+        self.assertIn(
+            "convert_document",
+            selected_tools("Convert budget.xlsx to budget.csv"),
+        )
+
+    def test_pdf_tools_read_merge_and_extract_pages(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source_a, source_b = root / "a.pdf", root / "b.pdf"
+            for path, count in ((source_a, 1), (source_b, 2)):
+                writer = PdfWriter()
+                for _ in range(count):
+                    writer.add_blank_page(width=200, height=200)
+                writer.write(path)
+            merged, extracted = root / "merged.pdf", root / "selected.pdf"
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent._paths, "BACKUP_DIR", root / "backups"):
+                    merge_result = agent.merge_pdf_files(
+                        [str(source_a), str(source_b)], str(merged)
+                    )
+                    extract_result = agent.extract_pdf_pages(
+                        str(merged), [1, 3], str(extracted)
+                    )
+                    invalid_pages = agent.extract_pdf_pages(
+                        str(merged), [4], str(root / "invalid.pdf")
+                    )
+                    inspected = agent.read_pdf(str(merged))
+            self.assertTrue(merge_result["success"])
+            self.assertEqual(merge_result["page_count"], 3)
+            self.assertEqual(len(PdfReader(merged).pages), 3)
+            self.assertEqual(inspected["page_count"], 3)
+            self.assertTrue(extract_result["success"])
+            self.assertEqual(len(PdfReader(extracted).pages), 2)
+            self.assertIn("between 1 and 3", invalid_pages["error"])
+
+    def test_excel_write_read_and_csv_conversions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workbook_path = root / "budget.xlsx"
+            csv_path = root / "budget.csv"
+            roundtrip_path = root / "roundtrip.xlsx"
+            rows = [["Item", "Amount"], ["Travel", 125.5], ["=1+1", 2]]
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent._paths, "BACKUP_DIR", root / "backups"):
+                    written = agent.write_excel_workbook(
+                        str(workbook_path), "Budget", rows
+                    )
+                    read = agent.read_excel_workbook(
+                        str(workbook_path), sheet="Budget"
+                    )
+                    exported = agent.convert_document(
+                        str(workbook_path), str(csv_path), sheet="Budget"
+                    )
+                    imported = agent.convert_document(
+                        str(csv_path), str(roundtrip_path)
+                    )
+
+            self.assertTrue(written["success"])
+            self.assertEqual(read["rows"], rows)
+            self.assertTrue(exported["success"])
+            self.assertTrue(imported["success"])
+            workbook = load_workbook(roundtrip_path, read_only=False)
+            try:
+                self.assertEqual(
+                    list(workbook["Sheet1"].values),
+                    [tuple(str(value) for value in row) for row in rows],
+                )
+                self.assertEqual(workbook["Sheet1"]["A3"].data_type, "s")
+            finally:
+                workbook.close()
+
+    def test_word_document_read_write_and_text_conversion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            document_path = root / "notes.docx"
+            text_path = root / "notes.txt"
+            content = "First paragraph\nSecond paragraph"
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent._paths, "BACKUP_DIR", root / "backups"):
+                    written = agent.write_word_document(
+                        str(document_path), content
+                    )
+                    read = agent.read_word_document(str(document_path))
+                    converted = agent.convert_document(
+                        str(document_path), str(text_path)
+                    )
+
+            self.assertTrue(written["success"])
+            self.assertEqual(read["text"], content)
+            self.assertTrue(converted["success"])
+            self.assertEqual(text_path.read_text(encoding="utf-8"), content)
+            self.assertEqual(
+                "\n".join(p.text for p in Document(document_path).paragraphs),
+                content,
+            )
+
+    def test_document_overwrite_decline_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "notes.docx"
+            original = Document()
+            original.add_paragraph("Keep this")
+            original.save(path)
+            original_bytes = path.read_bytes()
+
+            with patch.object(agent._files, "confirm", return_value=False):
+                result = agent.write_word_document(str(path), "Replace this")
+
+            self.assertIn("declined", result["error"])
+            self.assertEqual(path.read_bytes(), original_bytes)
+
     def test_append_csv_row_validates_header_quotes_cells_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -450,10 +582,13 @@ class ToolRoutingTests(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), original)
 
     def test_text_writer_rejects_fake_png_files(self):
-        result = agent.write_text_file("Parrylex-Test.png", "[PNG Placeholder]")
-
-        self.assertIn("error", result)
-        self.assertIn("binary file format", result["error"])
+        for extension in (".png", ".pdf", ".doc", ".xls"):
+            with self.subTest(extension=extension):
+                result = agent.write_text_file(
+                    "Parrylex-Test" + extension, "[not a binary document]"
+                )
+                self.assertIn("error", result)
+                self.assertIn("binary file format", result["error"])
 
     def test_placeholder_png_is_a_valid_one_pixel_image(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1170,6 +1305,52 @@ class ToolRoutingTests(unittest.TestCase):
 
             self.assertIn(
                 "contents do not match",
+                agent.goal_outcome_problem(messages),
+            )
+
+    def test_goal_excel_outcome_checks_written_cell_values(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "budget.xlsx"
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                agent.write_excel_workbook(
+                    str(path), "Budget", [["Item"], ["Travel"]]
+                )
+            arguments = {
+                "path": str(path),
+                "sheet": "Budget",
+                "start_cell": "A1",
+                "rows": [["Item"], ["Travel"]],
+            }
+            messages = [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "function": {
+                            "name": "write_excel_workbook",
+                            "arguments": arguments,
+                        }
+                    }],
+                },
+                {
+                    "role": "tool",
+                    "tool_name": "write_excel_workbook",
+                    "content": json.dumps({
+                        "success": True, "path": str(path),
+                    }),
+                },
+            ]
+            self.assertEqual(agent.goal_outcome_problem(messages), "")
+            workbook = load_workbook(path)
+            try:
+                workbook["Budget"]["A2"] = "Wrong"
+                workbook.save(path)
+            finally:
+                workbook.close()
+
+            self.assertIn(
+                "workbook cells do not match",
                 agent.goal_outcome_problem(messages),
             )
 
