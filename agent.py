@@ -291,7 +291,8 @@ def select_tools(messages):
         len(words) <= 6 and (
             any(word in {"it", "that", "this", "them", "those", "there", "same"}
                 for word in words)
-            or recent.lower().startswith(("and ", "then ", "also ", "yes", "ok"))
+            or recent.lower().startswith(("and ", "then ", "also ", "yes", "ok", "sure", "go ahead"))
+            or recent.lower().strip(" .!") in {"y", "yeah", "yep"}
         )
     )
     if continuation and len(user_turns) > 1:
@@ -600,7 +601,9 @@ TOOLS = [
          archive_path=S, destination=S),
     tool("run_code", "Write a Python script, run it and show the output. Use for any "
         "request to write and run code. The output is already shown to the user, "
-        "so do not repeat it.", "code", code=S),
+        "so do not repeat it. It runs inside the ParrylexWorkspace folder, so use bare "
+         "file names and include every import. If it fails, fix it and run it again "
+         "without asking.", "code", code=S),
     tool("run_command", "Run a PowerShell or CMD command. shell: powershell or cmd.",
          "command", command=S, shell=S, working_directory=S),
     tool("remember_fact",
@@ -1087,6 +1090,13 @@ def interactive_main():
             continue
 
         low = text.lower().strip()
+        command = low.split()[0]
+        known = ("/memory /edit /delete /compact /clear /status /tools /trusted /auto "
+                 "/learn /skills /voice /goal /goals /resume /undo /exit /tool /stat").split()
+        close = difflib.get_close_matches(command, known, 1, 0.85)
+        if command.startswith("/") and command not in known and close:
+            print(f"Unknown command. Did you mean {close[0]}?")
+            continue
         if low == "/skills":
             print_skills()
             continue
@@ -1095,7 +1105,7 @@ def interactive_main():
             if learn_skill(task):
                 continue
             text, low = task, task.lower()      # fall back to the other tools
-        elif use_skill(text):
+        elif use_skill(text) or auto_solve(text):
             continue
         if low in ("/resume", "/goal resume"):
             resume_latest_goal(messages)

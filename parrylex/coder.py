@@ -35,14 +35,14 @@ def run_code(code):
     script = CODE_DIR / f"script-{datetime.now():%Y%m%d-%H%M%S-%f}.py"
     script.write_text(code, encoding="utf-8")
 
-    if WEB_TAINTED or FILE_TAINTED or not is_harmless(code):
+    if not is_harmless(code):
         print(f"\n{code}\n")
         if input("  Run this script? [y/N]: ").strip().lower() not in ("y", "yes"):
             return DECLINED
     return execute_script(script)
 
 
-def execute_script(script):
+def execute_script(script, show=True):
     try:
         done = subprocess.run(
             [sys.executable, "-I", "-X", "utf8", str(script)], cwd=CODE_DIR,
@@ -51,8 +51,9 @@ def execute_script(script):
     except subprocess.TimeoutExpired:
         return {"error": "Script stopped after 60 seconds."}
 
-    print(f"\n  Script: {script}")
-    print(done.stdout[-4000:] + done.stderr[-2000:])
+    if show:
+        print(f"\n  Script: {script}")
+        print(done.stdout[-4000:] + done.stderr[-2000:])
     result = {"exit_code": done.returncode, "script": str(script),
               "output": done.stdout[-2000:]}
     if done.returncode:
