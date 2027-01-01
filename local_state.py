@@ -69,6 +69,72 @@ def connect(db_path=None):
             PRIMARY KEY (goal_id, step_index, signature)
         )
     """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS semantic_memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            type TEXT NOT NULL,
+            key TEXT NOT NULL DEFAULT '',
+            value TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'user',
+            evidence TEXT NOT NULL DEFAULT '',
+            confidence REAL NOT NULL DEFAULT 1.0,
+            importance INTEGER NOT NULL DEFAULT 3
+                CHECK (importance BETWEEN 1 AND 5),
+            valid_from TEXT NOT NULL,
+            valid_until TEXT,
+            is_core INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_accessed_at TEXT
+        )
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS semantic_memories_active
+        ON semantic_memories(valid_until, importance, updated_at)
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS episodic_memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            summary TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            topics_json TEXT NOT NULL DEFAULT '[]',
+            importance INTEGER NOT NULL DEFAULT 3
+                CHECK (importance BETWEEN 1 AND 5),
+            created_at TEXT NOT NULL,
+            last_accessed_at TEXT,
+            consolidated_into INTEGER,
+            consolidation_key TEXT UNIQUE
+        )
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS episodic_memories_recent
+        ON episodic_memories(occurred_at DESC, importance)
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS memory_embeddings (
+            item_id TEXT PRIMARY KEY,
+            model_name TEXT NOT NULL,
+            vector_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    connection.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
+        USING fts5(item_id UNINDEXED, tier UNINDEXED, text)
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS memory_metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS working_memory (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
     connection.commit()
     try:
         yield connection

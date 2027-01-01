@@ -9,6 +9,7 @@ import builtins
 import contextlib
 import ctypes
 import csv
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import difflib
 import fnmatch
 import hashlib
@@ -16,6 +17,7 @@ import inspect
 import io
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -26,13 +28,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import webbrowser
 import zipfile
 import zlib
-from datetime import datetime
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, urlparse
@@ -1282,8 +1285,8 @@ def trim_history(messages):
 # ============================================================
 
 def print_status(messages):
-    memories = load_memory()
-    sessions = load_sessions()
+    memory_info = memory_status()
+    sessions = load_sessions(1)
     goals = local_state.list_goals()
     pending_undo = local_state.list_file_undo()
     index_status = indexed_file_status()
@@ -1291,8 +1294,10 @@ def print_status(messages):
     print(f"Model          : {MODEL}")
     print(f"Trusted mode   : {'ON' if TRUSTED_MODE else 'OFF'}")
     print(f"Confirm destructive : {'ON' if CONFIRM_DESTRUCTIVE else 'OFF'}")
-    print(f"Memory entries : {len(memories)}")
-    print(f"Session notes  : {len(sessions)}")
+    print(f"Core facts     : {memory_info['core']}")
+    print(f"Semantic facts : {memory_info['semantic']}")
+    print(f"Episodic logs  : {memory_info['episodic']}")
+    print(f"Memory vectors : {memory_info['vectors']} ({memory_info['embedding_model']})")
     print(f"Saved goals    : {len(goals)}")
     print(f"Pending undos  : {len(pending_undo)}")
     print(f"Indexed files  : {index_status['indexed_files']}")
@@ -1351,6 +1356,7 @@ def interactive_main():
         if not text:
             continue
 
+        wait_for_memory_extraction(timeout=30)
         low = text.lower().strip()
         command = low.split()[0]
         known = ("/memory /edit /delete /compact /clear /status /tools /trusted /auto "
@@ -1381,11 +1387,13 @@ def interactive_main():
         if needs_plan(text):
             print("\n  This takes several steps, so here is a plan first.")
             run_goal(text, messages)
+            schedule_memory_extraction(text)
             continue
         if low == "/goal" or low.startswith("/goal "):
             goal = text[5:].strip()
             if goal:
                 run_goal(goal, messages)
+                schedule_memory_extraction(goal)
             else:
                 print("Use: /goal describe what you want done")
             continue
@@ -1417,11 +1425,18 @@ def interactive_main():
             break
         if low in ("/memory", "/mem"):
             mems = load_memory()
+            core = {
+                (item["type"], item["key"], item["value"])
+                for item in _core_memory_items()
+            }
             if not mems:
                 print("Saved memories: (none)")
             for number, m in enumerate(mems, 1):
                 label = f"{m['key']}: " if m["key"] else ""
-                print(f"  {number}. [{m['type']}] {label}{m['value']}")
+                pinned = " (pinned core)" if (
+                    m["type"], m["key"], m["value"]
+                ) in core else ""
+                print(f"  {number}. [{m['type']}] {label}{m['value']}{pinned}")
             print("  /edit <number> <new value>   /delete <number>")
             continue
         command = low.split(" ", 1)[0]
@@ -1497,6 +1512,7 @@ def interactive_main():
             if PLAN_REQUESTED:
                 PLAN_REQUESTED = False
                 run_goal(text, messages)     # your words, not the model's
+            schedule_memory_extraction(text)
             last = messages[-1]
             if voice and last["role"] == "assistant":
                 speak(last.get("content", ""))
@@ -1634,16 +1650,25 @@ def main(argv=None):
             if PLAN_REQUESTED:
                 PLAN_REQUESTED = False
                 run_goal(prompt, messages)
+        schedule_memory_extraction(prompt)
+        wait_for_memory_extraction(timeout=60)
+        save_session_summary(messages)
         return 0
     if args.command == "goal":
         warm_up()
         PLAN_REQUESTED = False
-        run_goal(" ".join(args.goal), messages)
+        prompt = " ".join(args.goal)
+        messages.append({"role": "user", "content": prompt})
+        run_goal(prompt, messages)
+        schedule_memory_extraction(prompt)
+        wait_for_memory_extraction(timeout=60)
+        save_session_summary(messages)
         return 0
     if args.command == "resume":
         warm_up()
         PLAN_REQUESTED = False
         resume_latest_goal(messages)
+        save_session_summary(messages)
         return 0
     return 2
 

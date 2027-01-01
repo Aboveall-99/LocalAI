@@ -11,5 +11,8 @@ ddgs==9.16.3
 faster-whisper
 sounddevice
 
+# Local-only semantic memory embeddings
+fastembed>=0.7,<1
+
 # Isolated browser automation (install Chromium separately; see README).
 playwright>=1.50

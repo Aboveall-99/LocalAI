@@ -293,6 +293,7 @@ def run_goal(goal, messages, saved_goal=None):
     if first_step >= len(steps):
         if goal_id:
             local_state.set_goal_status(goal_id, "completed")
+            clear_active_goal()
         print("  This goal has no remaining steps.")
         return
 
@@ -310,6 +311,7 @@ def run_goal(goal, messages, saved_goal=None):
 
     if goal_id is None:
         goal_id = local_state.create_goal(goal, steps)
+    set_active_goal(goal)
     original_system = None
     if messages and messages[0].get("role") == "system":
         original_system = messages[0]
@@ -432,6 +434,9 @@ def run_goal(goal, messages, saved_goal=None):
             current = local_state.get_goal(goal_id)
             if current and current["status"] == "running":
                 local_state.set_goal_status(goal_id, "paused", "Goal run interrupted.")
+            set_active_goal(goal)
+        else:
+            clear_active_goal()
         IN_GOAL = False
         GOAL_STEP = ""
         GOAL_FAILED_CALLS.clear()

@@ -25,7 +25,7 @@ Parrylex is a tool-calling AI agent that runs its language model **on your own P
 | 🌐 Browser | Navigate and inspect pages in an isolated Playwright Chromium session |
 | 🔎 File index | Search local text from Desktop, Documents and Downloads |
 | 🖼️ OCR | Fall back to screen text when UI Automation finds no controls |
-| 🧠 Memory | Saved facts, preferences, paths and session summaries |
+| 🧠 Memory | Pinned working context, timestamped facts, and searchable session history |
 | 🎙️ Voice | Push-to-talk input and spoken replies |
 | 🎯 Goals | Plan multi-step tasks, checkpoint progress and resume interrupted goals |
 | ↩️ Undo | Reverse supported file changes when their targets have not changed |
@@ -141,6 +141,15 @@ inspect the controls in Visual Studio Code
 | `/clear` | Clear the conversation and web-content flag |
 | `/exit` | Save a session summary and quit |
 
+Memory is stored locally in `%LOCALAPPDATA%\Parrylex\state.sqlite3`. Pinned
+profile facts and the active goal are kept in a small always-injected block;
+other facts and session summaries are retrieved only when relevant. FTS5 handles
+exact terms and a local FastEmbed model adds semantic search. The embedding model
+downloads on first use, then runs locally. Durable facts are extracted
+asynchronously from user messages; raw chat turns are not stored as long-term
+facts. Existing `~/.qwen_agent_memory.json` and `~/.qwen_agent_sessions.json`
+files are imported once and left in place.
+
 ## 🔒 Safety and privacy
 
 > [!WARNING]
@@ -153,7 +162,8 @@ inspect the controls in Visual Studio Code
   emptying the Recycle Bin.
 - Move the mouse to the top-left corner to stop desktop automation.
 - The language model and speech recognition run locally. Web searches and page requests go online, and models download on first use.
-- Memory is saved **unencrypted** in your user folder. Don't store passwords.
+- Memory is saved **unencrypted** in the local SQLite database above. Don't store
+  passwords.
 
 ## 🗺️ Roadmap
 
