@@ -261,6 +261,23 @@ def verify_goal_file_existence(goal, step, messages):
     return True
 
 
+TYPE_WORDS = {
+    "docx": r"word|docx?|document", "pdf": r"pdf",
+    "xlsx": r"excel|spreadsheet|workbook|xlsx|timetable",
+    "csv": r"csv", "zip": r"zip", "txt": r"text|txt|notes?",
+}
+
+
+def may_name_file(name, goal, allowed):
+    """The planner may pick a name when you asked for a file type but gave no name."""
+    kind = name.rsplit(".", 1)[-1].lower()
+    if kind not in TYPE_WORDS or any(a.lower().endswith("." + kind) for a in allowed):
+        return False
+    asks = re.search(r"\b(make|create|put|save|write|need|give|turn|zip|generate|convert)\b",
+                     goal, re.IGNORECASE)
+    return bool(asks and re.search(rf"\b(?:{TYPE_WORDS[kind]})\b", goal, re.IGNORECASE))
+
+
 def plan_problem(goal, steps, context=""):
     """Catch the two mistakes a small model makes most: lost patterns, extras."""
     plan = " ".join(steps).lower()
@@ -280,6 +297,9 @@ def plan_problem(goal, steps, context=""):
         if not (name.rsplit(".", 1)[0] in stems
                 and re.search(rf"\b{name.rsplit('.', 1)[-1]}\b", goal, re.IGNORECASE))
     }
+    named = file_mentions(goal)
+    unexpected_files = {name for name in unexpected_files
+                        if not may_name_file(name, goal, named)}
     if unexpected_files:
         name = sorted(unexpected_files)[0]
         return f"The plan introduced unrelated file {name}. Use only files in the goal or context."
@@ -318,6 +338,9 @@ def plan_task():
     if IN_GOAL:
         return {"success": True, "message": "A plan is already running."}
     PLAN_REQUESTED = True
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    if runtime:                  # the main loop reads its own copy of this flag
+        runtime.PLAN_REQUESTED = True
     return {"success": True, "message": "A plan will be shown to the user."}
 
 
@@ -898,7 +921,8 @@ def goal_outcome_problem(messages, step="", goal=""):
 
 
 def run_goal(goal, messages, saved_goal=None, automatic_resume_count=0):
-    global IN_GOAL, GOAL_STEP, GOAL_FAILED_CALLS
+    global IN_GOAL, GOAL_STEP, GOAL_FAILED_CALLS, PLAN_REQUESTED
+    PLAN_REQUESTED = False       # a goal is already the plan
     runtime = sys.modules.get("agent") or sys.modules.get("__main__")
     process_message_fn = (
         getattr(runtime, "process_message", process_message)

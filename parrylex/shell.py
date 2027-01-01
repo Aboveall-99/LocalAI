@@ -44,6 +44,9 @@ def run_command(command, shell="powershell", working_directory=""):
         return {"error": "Command is empty."}
     if shell not in ("powershell", "cmd"):
         return {"error": "Shell must be powershell or cmd."}
+    if shell == "cmd" and "\n" in command:
+        return {"error": "cmd runs only the first line. To create a file, use a file "
+                         "tool such as write_excel_workbook or create_text_file."}
     folder = resolve_path(working_directory) if working_directory else Path.home()
     if not folder.is_dir():
         return {"error": f"Not an existing folder: {folder}"}

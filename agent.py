@@ -392,9 +392,36 @@ TEXT_WRITERS = {"create_text_file", "write_text_file", "append_csv_row",
                 "create_placeholder_png"}
 
 
+SPREADSHEET_REQUEST = re.compile(r"\b(?:spreadsheet|excel|workbook)\b|\.xlsx\b",
+                                 re.IGNORECASE)
+GO_AHEAD = re.compile(
+    r"\s*(?=\w)(?:(?:ok(?:ay)?|yes|y|sure|please|now)\b[\s,]*)*"
+    r"(?:(?:go ahead|do it|start(?: creating| it)?|create (?:it|that)|make (?:it|that)|"
+    r"proceed|continue)\b)?\W*$", re.IGNORECASE)
+
+
+def wants_new_spreadsheet(messages):
+    """A request to make a spreadsheet, including a later "ok" or "create it"."""
+    asked = [str(m.get("content", "")) for m in messages if m.get("role") == "user"]
+    while len(asked) > 1 and GO_AHEAD.match(asked[-1]):
+        asked.pop()
+    text = GOAL_STEP or (asked[-1] if asked else "")
+    return bool(SPREADSHEET_REQUEST.search(text)
+                and re.search(r"\b(?:create|make|need|build|save|give|want)\b",
+                              text, re.IGNORECASE)
+                and not re.search(r"\bcsv\b", text, re.IGNORECASE))
+
+
 def select_tools(messages):
     """Offer no plain-text writers when the request only names Office or PDF files."""
     tools = _select_tools(messages)
+    if wants_new_spreadsheet(messages):
+        # Offer the real Excel tool, and nothing that only talks about doing it.
+        unwanted = TEXT_WRITERS | {"plan_task", "run_command"}
+        keep = [t for t in tools if t["function"]["name"] not in unwanted]
+        if not any(t["function"]["name"] == "write_excel_workbook" for t in keep):
+            keep += [t for t in TOOLS if t["function"]["name"] == "write_excel_workbook"]
+        return keep
     latest = GOAL_STEP or next((str(m.get("content", "")) for m in reversed(messages)
                                 if m.get("role") == "user"), "")
     if (re.search(r"\.(?:xlsx|docx|pdf)\b", latest, re.IGNORECASE)
