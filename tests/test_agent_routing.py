@@ -150,6 +150,177 @@ class ToolRoutingTests(unittest.TestCase):
         execute.assert_called_once_with("web_search", {"query": step})
         self.assertEqual(messages[-1]["content"], "A sourced summary is ready.")
 
+    def test_goal_file_paths_use_desktop_and_resolve_saved_merge_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            desktop = Path(temporary) / "Desktop"
+            desktop.mkdir()
+            sources = [desktop / "first.pdf", desktop / "second.pdf"]
+            for path in sources:
+                path.write_bytes(b"%PDF-test")
+            artifacts = [
+                {"kind": "file", "path": str(path)} for path in sources
+            ]
+            with patch.object(agent.local_state, "list_artifacts",
+                              return_value=artifacts):
+                with patch.object(agent._paths, "get_desktop_path",
+                                  return_value=desktop):
+                    with patch.object(agent, "IN_GOAL", True):
+                        with patch.object(agent, "GOAL_CONTEXT",
+                                          "Create the PDFs on the Desktop"):
+                            with patch.object(agent, "GOAL_STEP",
+                                              "Create first.pdf"):
+                                pdf = agent.resolve_goal_file_paths(
+                                    "write_pdf_document",
+                                    {"path": "sample.pdf", "pages": ["Text"]},
+                                )
+                            with patch.object(agent, "GOAL_STEP",
+                                              "Merge the PDFs"):
+                                merged = agent.resolve_goal_file_paths(
+                                    "merge_pdf_files",
+                                    {
+                                        "sources": ["first.pdf", "second.pdf"],
+                                        "destination": "combined.pdf",
+                                    },
+                                )
+
+        self.assertEqual(
+            Path(pdf["path"]), (desktop / "sample.pdf").resolve()
+        )
+        self.assertEqual(
+            [Path(source) for source in merged["sources"]], sources
+        )
+        self.assertEqual(
+            Path(merged["destination"]), desktop / "combined.pdf"
+        )
+
+    def test_goal_step_cannot_complete_without_its_named_file_tool(self):
+        messages = [
+            {"role": "assistant", "tool_calls": [{
+                "function": {"name": "web_search", "arguments": {"query": "news"}}
+            }]},
+            {"role": "tool", "tool_name": "web_search", "content": "{}"},
+        ]
+
+        problem = agent.goal_outcome_problem(
+            messages,
+            step="Create first.pdf using write_pdf_document.",
+        )
+
+        self.assertIn("did not call its required file tool", problem)
+        self.assertIn("write_pdf_document", problem)
+        self.assertIn(
+            "no file-changing tool",
+            agent.goal_outcome_problem(
+                messages, step="Create first.pdf on the Desktop."
+            ),
+        )
+
+    def test_goal_output_must_be_on_requested_desktop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop = root / "Desktop"
+            desktop.mkdir()
+            outside = root / "marker.txt"
+            outside.write_text("marker", encoding="utf-8")
+            messages = [
+                {"role": "assistant", "tool_calls": [{
+                    "function": {
+                        "name": "create_text_file",
+                        "arguments": {
+                            "path": str(outside), "content": "marker",
+                        },
+                    }
+                }]},
+                {"role": "tool", "tool_name": "create_text_file",
+                 "content": json.dumps({
+                     "success": True, "path": str(outside),
+                 })},
+            ]
+            with patch.object(agent._paths, "get_desktop_path",
+                              return_value=desktop):
+                problem = agent.goal_outcome_problem(
+                    messages,
+                    step="Create marker.txt using create_text_file.",
+                    goal="Create marker.txt on the Desktop.",
+                )
+
+        self.assertIn("wrote outside the requested Desktop", problem)
+
+    def test_goal_creates_and_merges_pdfs_on_requested_desktop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop = root / "Desktop"
+            desktop.mkdir()
+            database = root / "state.sqlite3"
+            goal = (
+                "Create first.pdf and second.pdf on the Desktop, then merge "
+                "them into combined.pdf."
+            )
+            steps = [
+                "Create first.pdf on the Desktop using write_pdf_document.",
+                "Create second.pdf on the Desktop using write_pdf_document.",
+                "Merge first.pdf and second.pdf into combined.pdf using "
+                "merge_pdf_files.",
+            ]
+
+            def convert_to_pdf(_source, destination):
+                writer = PdfWriter()
+                writer.add_blank_page(width=200, height=200)
+                writer.write(destination)
+
+            def perform_planned_step(current_messages):
+                step = agent.GOAL_STEP
+                if "write_pdf_document" in step:
+                    name = "write_pdf_document"
+                    filename = "first.pdf" if "first.pdf" in step else "second.pdf"
+                    arguments = {
+                        "path": filename,
+                        "pages": [f"Content for {filename}"],
+                    }
+                else:
+                    name = "merge_pdf_files"
+                    arguments = {
+                        "sources": ["first.pdf", "second.pdf"],
+                        "destination": "combined.pdf",
+                    }
+                result = agent.execute_tool(name, arguments)
+                current_messages.extend([
+                    {"role": "assistant", "content": "", "tool_calls": [{
+                        "function": {"name": name, "arguments": arguments}
+                    }]},
+                    {"role": "tool", "tool_name": name,
+                     "content": json.dumps(result)},
+                    {"role": "assistant", "content": "The step is complete."},
+                ])
+
+            messages = [{"role": "system", "content": ""}]
+            output = io.StringIO()
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                with patch.object(agent._paths, "get_desktop_path",
+                                  return_value=desktop):
+                    with patch.object(agent._files,
+                                      "_convert_word_document_to_pdf",
+                                      side_effect=convert_to_pdf):
+                        with patch.object(agent, "make_plan",
+                                          return_value=steps):
+                            with patch.object(agent, "process_message",
+                                              side_effect=perform_planned_step):
+                                with patch.object(agent, "AUTONOMOUS", True):
+                                    with contextlib.redirect_stdout(output):
+                                        agent.run_goal(goal, messages)
+                saved = agent.local_state.list_goals()
+
+            expected = [
+                desktop / "first.pdf",
+                desktop / "second.pdf",
+                desktop / "combined.pdf",
+            ]
+            self.assertEqual(saved[0]["status"], "completed")
+            self.assertTrue(all(path.is_file() for path in expected))
+            self.assertEqual(
+                len(PdfReader(desktop / "combined.pdf").pages), 2
+            )
+
     def test_goal_quiet_runner_shows_empty_response_diagnostics(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -1642,6 +1813,10 @@ class ToolRoutingTests(unittest.TestCase):
             def fake_process(current_messages):
                 nonlocal calls
                 calls += 1
+                self.assertEqual(agent.GOAL_STEP, "Verify the file contents")
+                self.assertEqual(
+                    agent.GOAL_CONTEXT, "Verify the file contents"
+                )
                 if calls == 1:
                     current_messages.append({
                         "role": "assistant",

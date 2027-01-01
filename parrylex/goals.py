@@ -321,6 +321,9 @@ GOAL_WRITE_TOOLS = {
     "create_text_file", "write_text_file", "edit_file",
     "write_pdf_document", "write_excel_workbook", "write_word_document",
 }
+GOAL_DESKTOP_OUTPUTS = GOAL_FILE_MUTATIONS - {
+    "delete_file", "delete_directory",
+}
 
 
 def goal_tool_outcomes(messages):
@@ -359,14 +362,43 @@ def goal_tool_outcomes(messages):
     return list(latest.values())
 
 
-def goal_outcome_problem(messages):
+def goal_outcome_problem(messages, step="", goal=""):
     """Check postconditions for common file changes before completing a step."""
-    for name, arguments, result in goal_tool_outcomes(messages):
+    outcomes = goal_tool_outcomes(messages)
+    called_tools = {name for name, _, _ in outcomes}
+    required_tools = [
+        name for name in GOAL_FILE_MUTATIONS
+        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", str(step))
+    ]
+    missing_tools = [name for name in required_tools if name not in called_tools]
+    if missing_tools:
+        return (
+            "The step did not call its required file tool: "
+            + ", ".join(missing_tools)
+        )
+    file_change_requested = bool(
+        re.search(
+            r"\b(?:create|make|generate|write|save|merge|split|convert|"
+            r"extract|copy|move|rename|edit|append|update|delete|remove|zip)\b",
+            str(step), re.IGNORECASE,
+        )
+        and re.search(r"\b[\w-]+\.[A-Za-z0-9]{1,10}\b", str(step))
+    )
+    if (file_change_requested
+            and not called_tools.intersection(GOAL_FILE_MUTATIONS)):
+        return "The step requested a file change but called no file-changing tool."
+
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    paths_module = getattr(runtime, "_paths", None) if runtime else None
+    desktop_requested = bool(re.search(
+        r"\b(?:on|to|in|inside)\s+(?:(?:my|the)\s+)?desktop\b",
+        str(goal) + " " + str(step), re.IGNORECASE,
+    ))
+    for name, arguments, result in outcomes:
         if name not in GOAL_FILE_MUTATIONS:
             continue
         if not isinstance(result, dict):
             return f"{name} returned no structured result."
-        runtime = sys.modules.get("agent") or sys.modules.get("__main__")
         error_fn = (
             getattr(runtime, "tool_result_error", tool_result_error)
             if runtime else tool_result_error
@@ -427,7 +459,24 @@ def goal_outcome_problem(messages):
         if not isinstance(path_value, str) or not path_value.strip():
             return f"{name} did not identify the affected path."
 
-        path = Path(path_value)
+        try:
+            path = Path(
+                paths_module.resolve_path(path_value)
+                if paths_module else resolve_path(path_value)
+            )
+        except (OSError, TypeError, ValueError) as error:
+            return f"Could not resolve {name} output path: {error}"
+        if desktop_requested and name in GOAL_DESKTOP_OUTPUTS:
+            try:
+                desktop = Path(
+                    paths_module.get_desktop_path()
+                    if paths_module else resolve_path("Desktop")
+                ).resolve()
+                output_path = path.resolve()
+            except (OSError, TypeError, ValueError) as error:
+                return f"Could not verify {name} Desktop location: {error}"
+            if output_path != desktop and desktop not in output_path.parents:
+                return f"{name} wrote outside the requested Desktop: {output_path}"
         try:
             if name in {"delete_file", "delete_directory"}:
                 if path.exists():
@@ -604,6 +653,7 @@ def run_goal(goal, messages, saved_goal=None):
     IN_GOAL = True
     if runtime:
         runtime.IN_GOAL = True
+        runtime.GOAL_CONTEXT = goal
     done = [f"step {index + 1}: previously completed"
             for index in range(first_step)]
     started, completed = time.monotonic(), False
@@ -621,6 +671,8 @@ def run_goal(goal, messages, saved_goal=None):
                 for failure in local_state.list_goal_failed_calls(goal_id, index)
             )
             GOAL_STEP = step
+            if runtime:
+                runtime.GOAL_STEP = step
             recovery_note = ""
             if saved_goal and saved_goal["active_step"] == index:
                 recovery_note = (
@@ -677,7 +729,9 @@ def run_goal(goal, messages, saved_goal=None):
                     break
                 if any("This exact tool call already failed." in r for r in failed):
                     break
-                outcome_problem = goal_outcome_problem(messages[start:])
+                outcome_problem = goal_outcome_problem(
+                    messages[start:], step=step, goal=goal
+                )
                 if not failed and not outcome_problem:
                     break
                 if (not failed and (
@@ -709,7 +763,9 @@ def run_goal(goal, messages, saved_goal=None):
                           if last["role"] == "assistant" else "")
             declined = any(DECLINED["error"] in result for result in tool_results)
             broken = bool(failed_results(messages[start:]))
-            outcome_problem = goal_outcome_problem(messages[start:])
+            outcome_problem = goal_outcome_problem(
+                messages[start:], step=step, goal=goal
+            )
             description = short_goal_description(step)
             if (not tool_results or declined or broken or outcome_problem or not answer
                     or answer == EMPTY_RESPONSE_FAILURE
@@ -747,6 +803,8 @@ def run_goal(goal, messages, saved_goal=None):
         IN_GOAL = False
         if runtime:
             runtime.IN_GOAL = False
+            runtime.GOAL_CONTEXT = ""
+            runtime.GOAL_STEP = ""
         GOAL_STEP = ""
         GOAL_FAILED_CALLS.clear()
         if original_system is not None:

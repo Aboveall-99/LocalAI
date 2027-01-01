@@ -310,6 +310,7 @@ TOOL_GROUPS = {
 ALWAYS = {"plan_task"}
 
 GOAL_STEP = ""          # the goal step being carried out, if any
+GOAL_CONTEXT = ""
 GOAL_CORE = {
     "create_directory", "create_text_file", "write_text_file", "edit_file",
     "append_csv_row", "read_text_file", "list_directory", "copy_file",
@@ -917,16 +918,17 @@ def tool_result_error(result):
     return ""
 
 
-def resolve_saved_source_path(source):
+def resolve_saved_source_path(source, prefer_saved=False):
     """Resolve a bare source filename only when one saved artifact matches."""
     text = str(source).strip().strip('"').strip("'")
     if not text or "/" in text or "\\" in text or Path(text).is_absolute():
         return text
-    try:
-        if _paths.resolve_path(text).is_file():
+    if not prefer_saved:
+        try:
+            if _paths.resolve_path(text).is_file():
+                return text
+        except (OSError, ValueError):
             return text
-    except (OSError, ValueError):
-        return text
 
     basename = Path(text).name.casefold()
     matches = {}
@@ -944,7 +946,89 @@ def resolve_saved_source_path(source):
                 "Use the full source path to choose one."
             )
         }
-    return str(next(iter(matches.values()))) if matches else text
+    if matches:
+        return str(next(iter(matches.values())))
+    try:
+        if _paths.resolve_path(text).is_file():
+            return text
+    except (OSError, ValueError):
+        pass
+    return text
+
+
+def resolve_goal_file_paths(name, arguments):
+    """Honor a goal's requested Desktop and reuse its saved merge inputs."""
+    resolved = dict(arguments)
+    if name == "convert_document" and isinstance(resolved.get("source"), str):
+        source = resolve_saved_source_path(
+            resolved["source"], prefer_saved=IN_GOAL
+        )
+        if isinstance(source, dict):
+            return source
+        resolved["source"] = source
+
+    if name == "merge_pdf_files" and IN_GOAL:
+        sources = resolved.get("sources")
+        if isinstance(sources, (list, tuple)):
+            selected = []
+            for source in sources:
+                if isinstance(source, str):
+                    source = resolve_saved_source_path(source, prefer_saved=True)
+                    if isinstance(source, dict):
+                        return source
+                selected.append(source)
+            resolved["sources"] = selected
+            source_paths = [
+                Path(_paths.resolve_path(source))
+                for source in selected if isinstance(source, str)
+            ]
+            destination = resolved.get("destination")
+            if (len(source_paths) == len(selected) and source_paths
+                    and isinstance(destination, str)
+                    and not Path(destination).is_absolute()
+                    and not Path(destination).drive
+                    and not re.search(r"[\\/]", destination)
+                    and len({path.parent.resolve() for path in source_paths}) == 1):
+                resolved["destination"] = str(
+                    source_paths[0].parent / destination
+                )
+
+    requested_desktop = bool(re.search(
+        r"\b(?:on|to|in|inside)\s+(?:(?:my|the)\s+)?desktop\b",
+        str(GOAL_CONTEXT) + " " + str(GOAL_STEP), re.IGNORECASE,
+    ))
+    desktop_outputs = {
+        "create_directory": ("path",),
+        "create_text_file": ("path",),
+        "write_text_file": ("path",),
+        "edit_file": ("path",),
+        "append_csv_row": ("path",),
+        "create_placeholder_png": ("path",),
+        "copy_file": ("destination",),
+        "move_file": ("destination",),
+        "rename_file": ("new_path",),
+        "create_zip": ("destination",),
+        "extract_zip": ("destination",),
+        "merge_pdf_files": ("destination",),
+        "extract_pdf_pages": ("destination",),
+        "write_excel_workbook": ("path",),
+        "write_word_document": ("path",),
+        "write_pdf_document": ("path",),
+        "convert_document": ("destination",),
+    }
+    if IN_GOAL and requested_desktop:
+        desktop = Path(_paths.get_desktop_path())
+        for field in desktop_outputs.get(name, ()):
+            value = resolved.get(field)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            path = Path(value)
+            head = re.split(r"[\\/]", value, maxsplit=1)[0].casefold()
+            alias = head.removeprefix("my ").removeprefix("the ").replace(" ", "")
+            if (not path.is_absolute() and not path.drive
+                    and alias not in {"desktop", "documents", "downloads"}):
+                resolved[field] = str((desktop / value).resolve())
+    return resolved
 
 
 def execute_tool(name, arguments):
@@ -969,7 +1053,11 @@ def execute_tool(name, arguments):
         sig = inspect.signature(func)
         if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
             arguments = {k: v for k, v in arguments.items() if k in sig.parameters}
-        if name == "convert_document" and isinstance(
+        if IN_GOAL:
+            arguments = resolve_goal_file_paths(name, arguments)
+            if arguments.get("error"):
+                return arguments
+        elif name == "convert_document" and isinstance(
                 arguments.get("source"), str):
             arguments = dict(arguments)
             source = resolve_saved_source_path(arguments["source"])
@@ -1286,7 +1374,7 @@ def process_message_inner(messages):
         "",
     ).strip()
     if GOAL_STEP:
-        user_text = ""          # a goal step picks its own tools; nothing is forced
+        user_text = GOAL_STEP
     if requires_web_search(user_text):
         call = {"function": {
             "name": "web_search", "arguments": {"query": user_text}

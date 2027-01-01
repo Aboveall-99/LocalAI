@@ -54,7 +54,7 @@ flowchart LR
 - **Cached app discovery** combines Start-menu apps and shortcuts to reduce repeated lookup time.
 - **Streaming responses** show text as it is generated.
 - **Context control** trims older history and tool output.
-- **Plan checks** keep work scoped to the current goal, retry failed steps, and verify file-system postconditions before marking common file changes complete.
+- **Plan checks** keep work scoped to the current goal, require named file tools, honor requested Desktop destinations, and verify file-system postconditions before marking file changes complete.
 
 ## ⚡ Quick start
 
