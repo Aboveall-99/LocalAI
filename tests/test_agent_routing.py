@@ -431,6 +431,14 @@ class ToolRoutingTests(unittest.TestCase):
             "convert_document",
             selected_tools("Convert budget.xlsx to budget.csv"),
         )
+        self.assertIn(
+            "convert_document",
+            selected_tools("Convert report.docx to PDF"),
+        )
+        self.assertIn(
+            "convert_document",
+            selected_tools("Convert report.pdf to an editable Word document"),
+        )
 
     def test_pdf_tools_read_merge_and_extract_pages(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -539,6 +547,85 @@ class ToolRoutingTests(unittest.TestCase):
 
             self.assertIn("declined", result["error"])
             self.assertEqual(path.read_bytes(), original_bytes)
+
+    def test_word_pdf_conversions_use_suite_fallbacks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            word_source = root / "report.docx"
+            pdf_source = root / "source.pdf"
+            pdf_output = root / "report.pdf"
+            word_output = root / "editable.docx"
+            Document().save(word_source)
+            pdf_writer = PdfWriter()
+            pdf_writer.add_blank_page(width=200, height=200)
+            pdf_writer.write(pdf_source)
+            word_formats = []
+
+            def fake_word_conversion(source, destination, output_format):
+                word_formats.append(output_format)
+                if output_format == "pdf":
+                    raise RuntimeError("Word is unavailable")
+                Document().save(destination)
+
+            def fake_libreoffice_conversion(source, destination, executable):
+                writer = PdfWriter()
+                writer.add_blank_page(width=200, height=200)
+                writer.write(destination)
+
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent._paths, "BACKUP_DIR", root / "backups"):
+                    with patch.object(
+                            agent._files, "_run_word_conversion",
+                            side_effect=fake_word_conversion):
+                        with patch.object(
+                                agent._files, "_find_libreoffice",
+                                return_value="soffice.exe"):
+                            with patch.object(
+                                    agent._files, "_run_libreoffice_pdf_conversion",
+                                    side_effect=fake_libreoffice_conversion):
+                                pdf_result = agent.convert_document(
+                                    str(word_source), str(pdf_output)
+                                )
+                        word_result = agent.convert_document(
+                            str(pdf_source), str(word_output)
+                        )
+
+            self.assertTrue(pdf_result["success"])
+            self.assertTrue(word_result["success"])
+            self.assertEqual(word_formats, ["pdf", "docx"])
+            self.assertEqual(len(PdfReader(pdf_output).pages), 1)
+            self.assertEqual(len(Document(word_output).sections), 1)
+
+    def test_word_pdf_conversion_reports_missing_office_suite(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "report.docx"
+            pdf_source = root / "source.pdf"
+            destination = root / "report.pdf"
+            Document().save(source)
+            writer = PdfWriter()
+            writer.add_blank_page(width=200, height=200)
+            writer.write(pdf_source)
+            with patch.object(agent._files, "_run_word_conversion",
+                              side_effect=RuntimeError("Word is unavailable")):
+                with patch.object(agent._files, "_find_libreoffice",
+                                  return_value=None):
+                    result = agent.convert_document(
+                        str(source), str(destination)
+                    )
+            with patch.object(agent._files, "_run_word_conversion",
+                              side_effect=RuntimeError("Word is unavailable")):
+                result_pdf_to_word = agent.convert_document(
+                    str(pdf_source), str(root / "editable.docx")
+                )
+
+            self.assertIn("Install Microsoft Word or LibreOffice", result["error"])
+            self.assertFalse(destination.exists())
+            self.assertIn(
+                "PDF-to-DOCX conversion requires Microsoft Word",
+                result_pdf_to_word["error"],
+            )
 
     def test_append_csv_row_validates_header_quotes_cells_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as temporary:

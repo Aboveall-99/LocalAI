@@ -86,8 +86,10 @@ PDF and Office support uses `pypdf`, `openpyxl` and `python-docx`, installed by
 `requirements.txt`. Parrylex can inspect/merge PDFs and extract selected pages;
 read and update `.xlsx` workbooks; read and write plain-text `.docx` documents;
 and convert PDF/DOCX to TXT, TXT to DOCX, and XLSX/CSV in either direction.
-Scanned PDF OCR, legacy `.doc`/`.xls`, Office layout preservation, and PDF export
-from Office documents are not supported. Document writes are backed up for undo.
+DOC/DOCX-to-PDF conversion uses installed Microsoft Word or LibreOffice;
+PDF-to-DOCX conversion uses Microsoft Word's PDF import. These suites are not
+bundled or installed by Parrylex. Scanned-PDF OCR and legacy `.xls` are not
+supported. Document writes are backed up for undo.
 
 Then run it:
 

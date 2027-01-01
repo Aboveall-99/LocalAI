@@ -790,8 +790,9 @@ TOOLS = [
          "Create or replace a modern .docx document from plain text.",
          "path content", path=S, content=S),
     tool("convert_document",
-         "Convert PDF or DOCX to TXT, TXT to DOCX, XLSX to CSV, or CSV to XLSX. "
-         "XLSX export uses one selected worksheet.",
+         "Convert DOC/DOCX to PDF using Word or LibreOffice, PDF to DOCX using "
+         "Microsoft Word, PDF/DOCX to TXT, TXT to DOCX, and XLSX/CSV in either "
+         "direction. Office-suite conversions require the relevant suite installed.",
          "source destination", source=S, destination=S, sheet=S),
     tool("run_code", "Write a Python script, run it and show the output. Use for any "
         "request to write and run code. The output is already shown to the user, "

@@ -10,14 +10,17 @@ import platform
 import re
 import shutil
 import struct
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
 
 from docx import Document
+from docx.opc.exceptions import PackageNotFoundError
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils.cell import coordinate_to_tuple
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
 
 def get_system_info():
     disk = shutil.disk_usage(Path.home().anchor)
@@ -1142,8 +1145,154 @@ def write_word_document(path, content):
     return result
 
 
+def _find_libreoffice():
+    executable = shutil.which("soffice.exe") or shutil.which("soffice")
+    if executable:
+        return executable
+    candidates = [
+        Path(os.environ.get("ProgramFiles", "")) / "LibreOffice" / "program" / "soffice.exe",
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "LibreOffice" / "program" / "soffice.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "LibreOffice" / "program" / "soffice.exe",
+    ]
+    return next((str(path) for path in candidates if path.is_file()), None)
+
+
+def _run_word_conversion(source, destination, output_format):
+    """Use Microsoft Word's local COM automation for PDF import/export."""
+    executable = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not executable:
+        raise RuntimeError("Microsoft Word automation requires Windows PowerShell.")
+
+    destination.unlink(missing_ok=True)
+    environment = os.environ.copy()
+    environment.update({
+        "PARRYLEX_WORD_SOURCE": str(source),
+        "PARRYLEX_WORD_DESTINATION": str(destination),
+        "PARRYLEX_WORD_FORMAT": output_format,
+    })
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$word = $null
+$document = $null
+try {
+    $word = New-Object -ComObject Word.Application
+    $word.Visible = $false
+    $word.DisplayAlerts = 0
+    $word.AutomationSecurity = 3
+    $readOnly = $env:PARRYLEX_WORD_FORMAT -eq 'pdf'
+    $document = $word.Documents.Open(
+        $env:PARRYLEX_WORD_SOURCE, $false, $readOnly, $false
+    )
+    $format = if ($env:PARRYLEX_WORD_FORMAT -eq 'pdf') { 17 } else { 16 }
+    $document.SaveAs2($env:PARRYLEX_WORD_DESTINATION, $format)
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+} finally {
+    if ($document -ne $null) { try { $document.Close(0) } catch {} }
+    if ($word -ne $null) { try { $word.Quit() } catch {} }
+}
+"""
+    try:
+        completed = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-STA",
+             "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=environment, timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Microsoft Word conversion could not run: {error}") from error
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()
+        raise RuntimeError(
+            "Microsoft Word conversion failed"
+            + (f": {detail[:500]}" if detail else ".")
+        )
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise RuntimeError("Microsoft Word did not produce the requested output file.")
+
+
+def _run_libreoffice_pdf_conversion(source, destination, executable):
+    """Use LibreOffice headlessly to export a DOC/DOCX as PDF."""
+    with tempfile.TemporaryDirectory(prefix="parrylex-office-") as temporary_dir:
+        work = Path(temporary_dir)
+        output = work / "output"
+        output.mkdir()
+        command = [
+            executable,
+            f"-env:UserInstallation={(work / 'profile').as_uri()}",
+            "--headless", "--convert-to", "pdf", "--outdir", str(output),
+            str(source),
+        ]
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=180,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError(f"LibreOffice conversion could not run: {error}") from error
+        converted = output / f"{source.stem}.pdf"
+        if completed.returncode != 0 or not converted.is_file():
+            detail = (completed.stderr or completed.stdout).strip()
+            raise RuntimeError(
+                "LibreOffice did not produce a PDF"
+                + (f": {detail[:500]}" if detail else ".")
+            )
+        shutil.copy2(converted, destination)
+
+
+def _validate_office_output(path, extension):
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError("The office suite produced no output.")
+    try:
+        if extension == ".pdf":
+            reader = _pdf_reader(path)
+            if not reader.pages:
+                raise RuntimeError("The office suite produced an empty PDF.")
+        elif extension == ".docx":
+            Document(path)
+    except (
+        OSError, ValueError, zipfile.BadZipFile, PdfReadError,
+        PackageNotFoundError,
+    ) as error:
+        raise RuntimeError(f"The office suite produced an invalid {extension} file: {error}") from error
+
+
+def _convert_word_document_to_pdf(source, destination):
+    word_error = ""
+    try:
+        _run_word_conversion(source, destination, "pdf")
+        _validate_office_output(destination, ".pdf")
+        return
+    except (
+        OSError, RuntimeError, subprocess.SubprocessError, ValueError,
+        zipfile.BadZipFile, PdfReadError, PackageNotFoundError,
+    ) as error:
+        word_error = str(error)
+
+    libreoffice = _find_libreoffice()
+    if not libreoffice:
+        raise RuntimeError(
+            f"{word_error} Install Microsoft Word or LibreOffice to convert "
+            "DOC/DOCX to PDF."
+        )
+    try:
+        _run_libreoffice_pdf_conversion(source, destination, libreoffice)
+        _validate_office_output(destination, ".pdf")
+    except (
+        OSError, RuntimeError, subprocess.SubprocessError, ValueError,
+        zipfile.BadZipFile, PdfReadError, PackageNotFoundError,
+    ) as error:
+        raise RuntimeError(
+            f"Word conversion failed ({word_error}); LibreOffice conversion "
+            f"failed ({error})."
+        ) from error
+
+
 def convert_document(source, destination, sheet=""):
-    """Convert supported PDF, DOCX, XLSX, CSV, and TXT pairs."""
+    """Convert documents, including Word/PDF pairs when a suite is installed."""
     source_path = resolve_path(source)
     target = resolve_path(destination)
     if not source_path.is_file():
@@ -1157,15 +1306,40 @@ def convert_document(source, destination, sheet=""):
     )
     supported = {
         (".pdf", ".txt"), (".docx", ".txt"), (".txt", ".docx"),
+        (".doc", ".pdf"), (".docx", ".pdf"), (".pdf", ".docx"),
         (".xlsx", ".csv"), (".csv", ".xlsx"),
     }
     if (source_ext, target_ext) not in supported:
         return {
             "error": "Supported conversions: PDF/DOCX to TXT, TXT to DOCX, "
-                     "and XLSX to CSV or CSV to XLSX."
+                     "DOC/DOCX to PDF, PDF to DOCX, and XLSX/CSV in either "
+                     "direction."
         }
 
-    if (source_ext, target_ext) == (".pdf", ".txt"):
+    if source_ext in {".doc", ".docx"} and target_ext == ".pdf":
+        try:
+            result = _write_document_output(
+                target,
+                lambda temporary: _convert_word_document_to_pdf(
+                    source_path, temporary
+                ),
+            )
+        except RuntimeError as error:
+            return {"error": str(error)}
+    elif source_ext == ".pdf" and target_ext == ".docx":
+        try:
+            result = _write_document_output(
+                target,
+                lambda temporary: (
+                    _run_word_conversion(source_path, temporary, "docx"),
+                    _validate_office_output(temporary, ".docx"),
+                ),
+            )
+        except RuntimeError as error:
+            return {
+                "error": f"{error} PDF-to-DOCX conversion requires Microsoft Word."
+            }
+    elif (source_ext, target_ext) == (".pdf", ".txt"):
         reader = _pdf_reader(source_path)
         content = "\n\n".join(
             page.extract_text() or "" for page in reader.pages

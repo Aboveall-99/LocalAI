@@ -109,5 +109,13 @@
     "prompt": "Read C:\\data\\metrics.csv and summarize the CPU usage column.",
     "expected_tools": ["read_text_file"],
     "excluded_tools": ["system_usage", "gpu_usage"]
+  },
+  {
+    "prompt": "Convert report.docx to PDF.",
+    "expected_tools": ["convert_document"]
+  },
+  {
+    "prompt": "Convert report.pdf to an editable Word document.",
+    "expected_tools": ["convert_document"]
   }
 ]
