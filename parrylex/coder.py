@@ -1,4 +1,10 @@
 # Write a Python script to a file, run it and print the answer.
+
+import ast
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 CODE_DIR = Path.home() / "ParrylexWorkspace"
 SAFE_IMPORTS = {"math", "cmath", "random", "itertools"}
 UNSAFE_NAMES = {"open", "exec", "eval", "compile", "__import__", "getattr", "setattr",

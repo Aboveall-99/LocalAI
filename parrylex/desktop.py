@@ -4,6 +4,13 @@
 # Emergency stop: slam the mouse into the top-left corner of the screen.
 # ============================================================
 
+import ctypes
+import json
+import re
+import subprocess
+import sys
+import time
+
 def automation():
     try:
         import pyautogui
@@ -119,6 +126,12 @@ def _ps_encoded(value):
 
 def inspect_controls(window, start_index=0, max_results=25, ocr_fallback=True):
     """Inspect named controls in a window through Windows UI Automation."""
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    powershell_json_fn = (
+        getattr(runtime, "powershell_json", powershell_json)
+        if runtime else powershell_json
+    )
+    ocr_screen_fn = getattr(runtime, "ocr_screen", ocr_screen) if runtime else ocr_screen
     window = str(window).strip()
     if not window:
         return {"error": "Give a window title to inspect."}
@@ -204,11 +217,11 @@ def inspect_controls(window, start_index=0, max_results=25, ocr_fallback=True):
         "__START__", str(start)
     ).replace("__LIMIT__", str(limit))
     try:
-        results = powershell_json(script)
+        results = powershell_json_fn(script)
     except (OSError, RuntimeError) as error:
         if not ocr_fallback:
             raise
-        fallback = ocr_screen(window)
+        fallback = ocr_screen_fn(window)
         if "error" in fallback:
             return {"error": str(error), "ocr_fallback": fallback}
         return {
@@ -220,7 +233,7 @@ def inspect_controls(window, start_index=0, max_results=25, ocr_fallback=True):
         result = results[0]
         if (ocr_fallback and result.get("window")
                 and not result.get("controls")):
-            fallback = ocr_screen(window)
+            fallback = ocr_screen_fn(window)
             result["ocr_fallback"] = fallback
             if "text" in fallback:
                 result["screen_text"] = fallback["text"]

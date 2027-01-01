@@ -2,8 +2,37 @@
 # PERSISTENT MEMORY & SESSION SUMMARIES (structured)
 # ============================================================
 
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 MEMORY_FILE = Path.home() / ".qwen_agent_memory.json"
 SESSIONS_FILE = Path.home() / ".qwen_agent_sessions.json"
+def _legacy_memory_file():
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    return getattr(runtime, "MEMORY_FILE", MEMORY_FILE) if runtime else MEMORY_FILE
+
+
+def _legacy_sessions_file():
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    return getattr(runtime, "SESSIONS_FILE", SESSIONS_FILE) if runtime else SESSIONS_FILE
+
+
+def _runtime_post(payload):
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    post_fn = getattr(runtime, "post", post) if runtime else post
+    return post_fn(payload)
+
+
 MAX_CORE_MEMORY_CHARS = 1600
 MAX_EPISODIC_RESULTS = 5
 MEMORY_STOP_WORDS = {
@@ -211,8 +240,8 @@ def _ensure_memory_migrated():
         ).fetchone()
         if migrated:
             return
-    memory_data = _read_legacy_json(MEMORY_FILE)
-    session_data = _read_legacy_json(SESSIONS_FILE)
+    memory_data = _read_legacy_json(_legacy_memory_file())
+    session_data = _read_legacy_json(_legacy_sessions_file())
     with local_state.connect() as connection:
         migrated = connection.execute(
             "SELECT value FROM memory_metadata WHERE key = ?",
@@ -330,13 +359,21 @@ def _embedding_client():
     return _EMBEDDING_CLIENT
 
 
-def _embed_texts(texts):
+def _embed_texts_impl(texts):
     client = _embedding_client()
     with _EMBEDDING_LOCK:
         vectors = list(client.embed(texts))
     if len(vectors) != len(texts):
         raise ValueError("The embedding model returned an unexpected vector count.")
     return [[float(value) for value in vector] for vector in vectors]
+
+
+def _embed_texts(texts):
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    patched = getattr(runtime, "_embed_texts", None) if runtime else None
+    if patched is not None and patched is not _embed_texts:
+        return patched(texts)
+    return _embed_texts_impl(texts)
 
 
 def _embedding_input(tier, row):
@@ -347,12 +384,19 @@ def _embedding_input(tier, row):
 
 def _report_embedding_error(error):
     global _EMBEDDING_WARNING_SHOWN
-    if not _EMBEDDING_WARNING_SHOWN:
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    warning_shown = (
+        getattr(runtime, "_EMBEDDING_WARNING_SHOWN", _EMBEDDING_WARNING_SHOWN)
+        if runtime else _EMBEDDING_WARNING_SHOWN
+    )
+    if not warning_shown:
         print(
             "  [Memory vector retrieval unavailable "
             f"({type(error).__name__}); using local FTS5 matches.]"
         )
         _EMBEDDING_WARNING_SHOWN = True
+        if runtime:
+            runtime._EMBEDDING_WARNING_SHOWN = True
 
 
 def _ensure_memory_embeddings():
@@ -648,7 +692,7 @@ def save_session_summary(messages):
         "options": {"temperature": 0.1, "num_ctx": OPTIONS["num_ctx"]},
     }
     try:
-        with post(payload) as response:
+        with _runtime_post(payload) as response:
             data = json.loads(response.read().decode("utf-8"))
         message = data.get("message", {}) if isinstance(data, dict) else {}
         summary = str(message.get("content", "")).strip()
@@ -688,7 +732,7 @@ def summarize_memories(memories):
         "options": {"temperature": 0.1, "num_ctx": OPTIONS["num_ctx"]},
     }
     try:
-        with post(payload) as response:
+        with _runtime_post(payload) as response:
             data = json.loads(response.read().decode("utf-8"))
         message = data.get("message", {}) if isinstance(data, dict) else {}
         raw = str(message.get("content", "")).strip() \
@@ -942,7 +986,7 @@ def forget_fact(keyword):
             "DELETE FROM working_memory WHERE instr(lower(value), ?) > 0", (kw,))
         if facts or episodes:                 # rebuild the index without old text
             connection.execute("INSERT INTO memory_fts(memory_fts) VALUES ('optimize')")
-    for path in (MEMORY_FILE, SESSIONS_FILE):
+    for path in (_legacy_memory_file(), _legacy_sessions_file()):
         _scrub_legacy_file(path, kw)
     return {"success": True, "removed": len(facts), "session_notes_removed": len(episodes)}
 
@@ -1095,7 +1139,7 @@ def extract_memories_from_turn(user_text):
             **OPTIONS, "temperature": 0, "num_predict": 512,   # same num_ctx: no reload
         },
     }
-    with post(payload) as response:
+    with _runtime_post(payload) as response:
         data = json.loads(response.read().decode("utf-8"))
     message = data.get("message", {}) if isinstance(data, dict) else {}
     content = message.get("content", "") if isinstance(message, dict) else ""
@@ -1159,8 +1203,13 @@ def schedule_memory_extraction(user_text):
     text = str(user_text).strip()
     if not text or text.startswith("/"):
         return False
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    extractor = (
+        getattr(runtime, "extract_memories_from_turn", extract_memories_from_turn)
+        if runtime else extract_memories_from_turn
+    )
     _EXTRACTION_FUTURES.append(
-        _EXTRACTION_EXECUTOR.submit(extract_memories_from_turn, text)
+        _EXTRACTION_EXECUTOR.submit(extractor, text)
     )
     return True
 

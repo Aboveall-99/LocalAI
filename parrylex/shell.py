@@ -2,6 +2,11 @@
 # STAGE 2: POWERSHELL AND CMD
 # ============================================================
 
+import ctypes
+import json
+import re
+import subprocess
+
 def is_admin():
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())

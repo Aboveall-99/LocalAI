@@ -26,6 +26,20 @@ def selected_tools(request):
 
 
 class ToolRoutingTests(unittest.TestCase):
+    def test_parrylex_modules_are_importable_with_agent_exports(self):
+        from parrylex import browser, files, goals, memory
+
+        self.assertTrue(all(callable(getattr(module, name, None)) for module, name in (
+            (browser, "web_search"),
+            (files, "write_text_file"),
+            (goals, "run_goal"),
+            (memory, "load_memory"),
+        )))
+        self.assertIs(agent.web_search, browser.web_search)
+        self.assertIs(agent.write_text_file, files.write_text_file)
+        self.assertIs(agent.run_goal, goals.run_goal)
+        self.assertIs(agent.load_memory, memory.load_memory)
+        self.assertNotIn("exec(", Path(agent.__file__).read_text(encoding="utf-8"))
     def test_web_search_does_not_load_filesystem_tools(self):
         tools = selected_tools("Search the web for the current Python release")
 

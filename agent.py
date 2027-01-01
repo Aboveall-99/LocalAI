@@ -147,14 +147,47 @@ SAFE_COMMAND_PATTERNS = [
     r"^Resolve-Path\b",
 ]
 
-# Sections live in parrylex/. They run in this module's namespace, so shared
-# settings and test patches behave exactly as when everything was one file.
-def _load(part):
-    path = Path(__file__).with_name("parrylex") / f"{part}.py"
-    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), globals())
+# Sections live in the parrylex package and are imported as real modules.
+from parrylex import (
+    apps as _apps,
+    browser as _browser,
+    coder as _coder,
+    desktop as _desktop,
+    files as _files,
+    folders as _folders,
+    goals as _goals,
+    memory as _memory,
+    paths as _paths,
+    processes as _processes,
+    shell as _shell,
+    skills as _skills,
+    system as _system,
+    voice as _voice,
+)
+from parrylex.compat import bind_runtime
 
 
-_load("paths")
+PARRYLEX_MODULES = (
+    _apps,
+    _browser,
+    _coder,
+    _desktop,
+    _files,
+    _folders,
+    _goals,
+    _memory,
+    _paths,
+    _processes,
+    _shell,
+    _skills,
+    _system,
+    _voice,
+)
+
+for _module in PARRYLEX_MODULES:
+    bind_runtime(_module)
+    for _name, _value in vars(_module).items():
+        globals()[_name] = _value
 
 # ============================================================
 # PROGRESS REPORTING
@@ -183,30 +216,6 @@ class Progress:
         if extra:
             msg += f"  {extra}"
         print(msg + " " * 10)  # clear residual characters
-
-_load("memory")
-
-_load("files")
-
-_load("shell")
-
-_load("apps")
-
-_load("processes")
-
-_load("system")
-
-_load("desktop")
-
-_load("folders")
-
-_load("browser")
-
-_load("voice")
-
-_load("goals")
-_load("coder")
-_load("skills")
 
 # ============================================================
 # LOAD ONLY THE TOOLS A REQUEST NEEDS
@@ -1626,6 +1635,12 @@ def run_evaluations(cases_path, use_model=False):
         failures += not passed
     print(f"\n{len(cases) - failures}/{len(cases)} routing cases passed.")
     return int(bool(failures))
+
+
+for _module in PARRYLEX_MODULES:
+    bind_runtime(_module)
+    for _name, _value in vars(_module).items():
+        globals()[_name] = _value
 
 
 def main(argv=None):

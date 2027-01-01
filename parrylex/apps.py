@@ -2,6 +2,12 @@
 # STAGE 3: APPLICATION MANAGEMENT
 # ============================================================
 
+import json
+import os
+import re
+import subprocess
+import time
+
 # Closing these could end your desktop or the agent's own window.
 KEEP_OPEN = {"explorer", "windowsterminal", "powershell", "pwsh", "cmd",
              "conhost", "applicationframehost"}

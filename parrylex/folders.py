@@ -2,6 +2,9 @@
 # FOLDERS, SIZES AND RECYCLE BIN
 # ============================================================
 
+import os
+import shutil
+
 RUNS_CODE = {".exe", ".bat", ".cmd", ".ps1", ".msi", ".lnk", ".vbs", ".js",
              ".com", ".scr", ".reg", ".hta", ".jar", ".py"}
 

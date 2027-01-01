@@ -1,4 +1,14 @@
 # Skills: scripts you confirmed as correct, saved for reuse.
+
+import ast
+import difflib
+import hashlib
+import json
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
 SKILL_DIR = Path.home() / "ParrylexSkills"
 SAME_ANSWER_LIMIT = 5       # then ask whether your answer might be wrong
 EXPLAIN_WORDS = re.compile(r"\b(prove|proves|proof|explain|explains|why)\b|show that",

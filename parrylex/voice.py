@@ -4,6 +4,10 @@
 # Confirmations are always typed, never spoken.
 # ============================================================
 
+import os
+import tempfile
+import threading
+
 WHISPER_MODEL = "small.en"    # "base.en" is faster but less accurate
 MICROPHONE = None             # a device number, or None for the Windows default
 VOICE_HINT = ("Commands for Parrylex: open start menu, open Notepad, RAM, "

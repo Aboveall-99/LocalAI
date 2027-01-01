@@ -2,6 +2,10 @@
 # STAGE 4: PROCESS AND RESOURCE MANAGEMENT
 # ============================================================
 
+import re
+import subprocess
+from .apps import KEEP_OPEN
+
 # Never ended by end_process: Windows itself, security, Ollama, terminals.
 PROTECTED_PROCESSES = KEEP_OPEN | {
     "system", "idle", "registry", "memory compression", "secure system",

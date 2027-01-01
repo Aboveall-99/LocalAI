@@ -2,6 +2,16 @@
 # TOOLS
 # ============================================================
 
+import csv
+import json
+import os
+import platform
+import re
+import shutil
+import struct
+import zipfile
+from pathlib import Path
+
 def get_system_info():
     disk = shutil.disk_usage(Path.home().anchor)
     return {

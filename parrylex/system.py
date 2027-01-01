@@ -2,6 +2,9 @@
 # STAGE 5: WINDOWS SYSTEM CONTROL
 # ============================================================
 
+import ctypes
+import time
+
 def press_key(code, times=1):
     for _ in range(times):
         ctypes.windll.user32.keybd_event(code, 0, 0, 0)
