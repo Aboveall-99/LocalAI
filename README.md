@@ -90,7 +90,9 @@ DOCX, and XLSX/CSV in either direction. Creating PDFs from text and
 DOC/DOCX-to-PDF conversion use installed Microsoft Word or LibreOffice;
 PDF-to-DOCX conversion uses Microsoft Word's PDF import. These suites are not
 bundled or installed by Parrylex. Scanned-PDF OCR and legacy `.xls` are not
-supported. Document writes are backed up for undo.
+supported. Conversions can use a bare source filename when it uniquely matches
+a saved, existing file; ambiguous matches require a full path. Document writes
+are backed up for undo.
 
 Then run it:
 

@@ -717,6 +717,58 @@ class ToolRoutingTests(unittest.TestCase):
                 result_pdf_to_word["error"],
             )
 
+    def test_convert_document_resolves_bare_source_to_saved_artifact(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "Desktop" / "report.docx"
+            source.parent.mkdir()
+            source.touch()
+            destination = root / "Desktop" / "report.pdf"
+            converted = {}
+
+            def fake_convert(source, destination, sheet=""):
+                converted["source"] = source
+                return {"success": True, "path": destination}
+
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                agent.local_state.record_artifact(
+                    str(source), "file", "write_word_document"
+                )
+                with patch.dict(agent.FUNCTIONS, {
+                        "convert_document": fake_convert}):
+                    result = agent.execute_tool("convert_document", {
+                        "source": "report.docx",
+                        "destination": str(destination),
+                    })
+
+            self.assertTrue(result["success"])
+            self.assertEqual(converted["source"], str(source))
+
+    def test_convert_document_does_not_guess_between_saved_source_matches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "Desktop" / "report.docx"
+            second = root / "Documents" / "report.docx"
+            first.parent.mkdir()
+            second.parent.mkdir()
+            first.touch()
+            second.touch()
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                agent.local_state.record_artifact(
+                    str(first), "file", "write_word_document"
+                )
+                agent.local_state.record_artifact(
+                    str(second), "file", "write_word_document"
+                )
+                result = agent.execute_tool("convert_document", {
+                    "source": "report.docx",
+                    "destination": str(root / "report.pdf"),
+                })
+
+            self.assertIn("More than one saved file named report.docx", result["error"])
+
     def test_append_csv_row_validates_header_quotes_cells_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -799,7 +799,9 @@ TOOLS = [
          "pages. Uses Microsoft Word or LibreOffice.",
          "path pages", path=S, pages=A),
     tool("convert_document",
-         "Convert DOC/DOCX to PDF using Word or LibreOffice, PDF to DOCX using "
+         "Convert existing files. A bare source filename uses a unique existing "
+         "saved-file match when available. Convert DOC/DOCX to PDF using Word or "
+         "LibreOffice, PDF to DOCX using "
          "Microsoft Word, PDF/DOCX to TXT, TXT to DOCX, and XLSX/CSV in either "
          "direction. Office-suite conversions require the relevant suite installed.",
          "source destination", source=S, destination=S, sheet=S),
@@ -915,6 +917,36 @@ def tool_result_error(result):
     return ""
 
 
+def resolve_saved_source_path(source):
+    """Resolve a bare source filename only when one saved artifact matches."""
+    text = str(source).strip().strip('"').strip("'")
+    if not text or "/" in text or "\\" in text or Path(text).is_absolute():
+        return text
+    try:
+        if _paths.resolve_path(text).is_file():
+            return text
+    except (OSError, ValueError):
+        return text
+
+    basename = Path(text).name.casefold()
+    matches = {}
+    for artifact in local_state.list_artifacts():
+        artifact_path = artifact.get("path", "")
+        if artifact.get("kind") != "file" or not isinstance(artifact_path, str):
+            continue
+        path = Path(artifact_path)
+        if path.name.casefold() == basename and path.is_file():
+            matches[str(path.resolve())] = path
+    if len(matches) > 1:
+        return {
+            "error": (
+                f"More than one saved file named {basename} exists. "
+                "Use the full source path to choose one."
+            )
+        }
+    return str(next(iter(matches.values()))) if matches else text
+
+
 def execute_tool(name, arguments):
     if name not in FUNCTIONS:
         return {"error": f"Unknown tool: {name}"}
@@ -937,6 +969,13 @@ def execute_tool(name, arguments):
         sig = inspect.signature(func)
         if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
             arguments = {k: v for k, v in arguments.items() if k in sig.parameters}
+        if name == "convert_document" and isinstance(
+                arguments.get("source"), str):
+            arguments = dict(arguments)
+            source = resolve_saved_source_path(arguments["source"])
+            if isinstance(source, dict):
+                return source
+            arguments["source"] = source
         if not approved_after_web(name, arguments):
             return DECLINED
         result = func(**arguments)
