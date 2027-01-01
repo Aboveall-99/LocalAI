@@ -172,8 +172,18 @@ def repair_file_verification_steps(goal, steps, first_step=0):
 
 def verify_goal_file_existence(goal, step, messages):
     """Verify explicit file-existence steps without another model response."""
-    if (not requests_file_existence_confirmation(goal)
-            or not requests_file_existence_confirmation(step)):
+    step_text = str(step)
+    verification_step = (
+        re.search(r"\b(?:confirm|verify|check|ensure)\b",
+                  step_text, re.IGNORECASE)
+        and file_mentions(step_text)
+        and (
+            "file_metadata" in step_text.casefold()
+            or re.search(r"\b(?:exist|exists|present)\b",
+                         step_text, re.IGNORECASE)
+        )
+    )
+    if not requests_file_existence_confirmation(goal) or not verification_step:
         return False
     runtime = sys.modules.get("agent") or sys.modules.get("__main__")
     execute = getattr(runtime, "execute_tool", None) if runtime else None
@@ -189,7 +199,11 @@ def verify_goal_file_existence(goal, step, messages):
     ))
     calls, results = [], []
     for filename in names:
-        source = resolve_saved(filename, prefer_saved=True)
+        source = (
+            "Desktop\\" + filename
+            if desktop_requested
+            else resolve_saved(filename, prefer_saved=True)
+        )
         if isinstance(source, dict):
             path = filename
             result = source

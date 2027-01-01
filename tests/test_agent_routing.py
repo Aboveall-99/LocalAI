@@ -1955,6 +1955,49 @@ class ToolRoutingTests(unittest.TestCase):
         for path in files:
             self.assertIn(str(path.resolve()), messages[-1]["content"])
 
+    def test_metadata_wording_still_runs_deterministic_file_verification(self):
+        goal = (
+            "Create source-one.pdf and source-two.pdf on my Desktop, merge "
+            "them into merged-result.pdf, and confirm each file exists."
+        )
+        metadata_step = (
+            "Check merged-result.pdf metadata on the Desktop using file_metadata."
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop = root / "Desktop"
+            desktop.mkdir()
+            files = [
+                desktop / "source-one.pdf",
+                desktop / "source-two.pdf",
+                desktop / "merged-result.pdf",
+            ]
+            for path in files:
+                path.write_bytes(b"test file")
+            messages = [{"role": "system", "content": ""}]
+            database = root / "state.sqlite3"
+            output = io.StringIO()
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                goal_id = agent.local_state.create_goal(goal, [metadata_step])
+                agent.local_state.set_goal_status(goal_id, "paused")
+                saved = agent.local_state.get_goal(goal_id)
+                with patch.object(agent._paths, "get_desktop_path",
+                                  return_value=desktop):
+                    with patch.object(agent, "process_message",
+                                      side_effect=AssertionError(
+                                          "Metadata verification should be deterministic."
+                                      )):
+                        with patch.object(agent, "AUTONOMOUS", True):
+                            with contextlib.redirect_stdout(output):
+                                agent.run_goal(goal, messages, saved)
+                final = agent.local_state.get_goal(goal_id)
+
+        self.assertEqual(final["status"], "completed")
+        self.assertIn("Verified that all requested files exist",
+                      messages[-1]["content"])
+        for path in files:
+            self.assertIn(str(path.resolve()), messages[-1]["content"])
+
     def test_goal_retries_a_step_without_a_tool_for_verification(self):
         messages = [{"role": "system", "content": ""}]
         calls = 0
