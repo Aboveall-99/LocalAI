@@ -662,6 +662,83 @@ TOOLS = [
 # EXECUTION AND OLLAMA
 # ============================================================
 
+TOOL_ACTION_LABELS = {
+    "open_path": "Open",
+    "read_text_file": "Read",
+    "edit_file": "Edit",
+    "create_text_file": "Create",
+    "write_text_file": "Update",
+    "create_directory": "Create folder",
+    "delete_directory": "Delete folder",
+    "delete_file": "Delete",
+    "copy_file": "Copy",
+    "move_file": "Move",
+    "rename_file": "Rename",
+    "list_directory": "List folder",
+    "file_metadata": "Inspect",
+    "search_filesystem": "Search files",
+    "web_search": "Search the web",
+    "read_web_page": "Read web page",
+    "open_url": "Open web page",
+    "create_zip": "Create archive",
+    "extract_zip": "Extract archive",
+    "run_code": "Run calculation",
+    "run_command": "Run command",
+    "inspect_controls": "Inspect window",
+    "act_on_control": "Use window control",
+    "type_text": "Type into window",
+    "remember_fact": "Save memory",
+    "forget_fact": "Remove memory",
+}
+
+
+def short_tool_target(value):
+    """Keep tool progress labels readable without printing full arguments."""
+    target = str(value).strip().replace("\r", " ").replace("\n", " ")
+    if "\\" in target or "/" in target:
+        target = target.rstrip("\\/").replace("/", "\\").rsplit("\\", 1)[-1]
+    return target[:55] + ("…" if len(target) > 55 else "")
+
+
+def tool_action_description(name, arguments):
+    label = TOOL_ACTION_LABELS.get(name, str(name or "Run tool").replace("_", " "))
+    arguments = arguments if isinstance(arguments, dict) else {}
+    if name in ("copy_file", "move_file"):
+        source = short_tool_target(arguments.get("source", ""))
+        destination = short_tool_target(arguments.get("destination", ""))
+        target = " to ".join(item for item in (source, destination) if item)
+    else:
+        target = next(
+            (short_tool_target(arguments[key]) for key in (
+                "path", "archive_path", "destination", "url", "window",
+                "name", "source",
+            ) if arguments.get(key)),
+            "",
+        )
+    return f"{label} {target}".strip()
+
+
+def print_tool_status(name, arguments, result):
+    """Show a concise completion status, never raw tool arguments."""
+    description = tool_action_description(name, arguments)
+    error = tool_result_error(result)
+    if error:
+        reason = " ".join(str(error).split())[:140]
+        print(f"  ✗ {description} — {reason}", flush=True)
+    else:
+        print(f"  ✓ {description}", flush=True)
+
+
+def tool_result_error(result):
+    if not isinstance(result, dict):
+        return "The tool returned an invalid result."
+    if result.get("error"):
+        return str(result["error"])
+    if result.get("success") is False:
+        return str(result.get("message") or "The operation did not complete successfully.")
+    return ""
+
+
 def execute_tool(name, arguments):
     if name not in FUNCTIONS:
         return {"error": f"Unknown tool: {name}"}
@@ -924,13 +1001,12 @@ def recover_empty_request(messages):
 
     if not name:
         return False
-    print(f"\n  > {name} {json.dumps(arguments)}", flush=True)
     result = execute_tool(name, arguments)
-    if "error" in result:
-        print("    failed: " + str(result["error"]))
-        response = f"I could not complete that request: {result['error']}"
+    print_tool_status(name, arguments, result)
+    error = tool_result_error(result)
+    if error:
+        response = f"I could not complete that request: {error}"
     else:
-        print("    done")
         if name == "inspect_controls":
             response = json.dumps(result, ensure_ascii=False, indent=2)
         elif name == "remember_fact":
@@ -964,37 +1040,37 @@ def process_message(messages):
         call = {"function": {
             "name": "web_search", "arguments": {"query": user_text}
         }}
-        print(f"\n  > web_search {json.dumps(call['function']['arguments'])[:200]}")
         result = execute_tool("web_search", call["function"]["arguments"])
+        print_tool_status("web_search", call["function"]["arguments"], result)
         messages.extend([
             {"role": "assistant", "content": "", "tool_calls": [call]},
             {"role": "tool", "tool_name": "web_search", "content": shorten(result)},
         ])
-        if "error" in result:
+        error = tool_result_error(result)
+        if error:
             response = (
                 "I couldn't verify this from web search, so I can't give a "
-                f"factual answer: {result['error']}"
+                f"factual answer: {error}"
             )
             print("\nParrylex: " + response)
             messages.append({"role": "assistant", "content": response})
             return
-        print("    done")
     elif requires_gpu_usage(user_text):
         call = {"function": {
             "name": "gpu_usage", "arguments": {"count": 5}
         }}
-        print("\n  > gpu_usage {\"count\": 5}")
         result = execute_tool("gpu_usage", call["function"]["arguments"])
+        print_tool_status("gpu_usage", call["function"]["arguments"], result)
         messages.extend([
             {"role": "assistant", "content": "", "tool_calls": [call]},
             {"role": "tool", "tool_name": "gpu_usage", "content": shorten(result)},
         ])
-        if "error" in result:
-            response = f"I couldn't read GPU usage: {result['error']}"
+        error = tool_result_error(result)
+        if error:
+            response = f"I couldn't read GPU usage: {error}"
             print("\nParrylex: " + response)
             messages.append({"role": "assistant", "content": response})
             return
-        print("    done")
 
     retried = nudged = False
     failed_calls = set()
@@ -1047,7 +1123,6 @@ def process_message(messages):
             data = call.get("function", {})
             name = data.get("name")
             arguments = data.get("arguments") or {}
-            print(f"\n  > {name} {json.dumps(arguments)[:200]}", flush=True)
             invalid_json = False
             try:
                 if isinstance(arguments, str):
@@ -1060,7 +1135,7 @@ def process_message(messages):
                     "error": "This exact tool call already failed. "
                     "It was not repeated; correct the arguments or ask the user."
                 }
-                print("    failed: " + result["error"])
+                print_tool_status(name, arguments, result)
                 messages.append({"role": "tool", "tool_name": name,
                                  "content": shorten(result)})
                 response = (
@@ -1074,10 +1149,9 @@ def process_message(messages):
                 result = {"error": "Arguments were not valid JSON."}
             else:
                 result = execute_tool(name, arguments)
-            if "error" in result:
+            if tool_result_error(result):
                 failed_calls.add(signature)
-            print("    " + ("failed: " + str(result["error"])
-                            if "error" in result else "done"))
+            print_tool_status(name, arguments, result)
             messages.append({"role": "tool", "tool_name": name,
                              "content": shorten(result)})
 

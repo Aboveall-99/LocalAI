@@ -388,6 +388,51 @@ class ToolRoutingTests(unittest.TestCase):
             for item in seen[1] if item["role"] == "system"
         ))
 
+    def test_tool_progress_uses_concise_status_without_raw_arguments(self):
+        cases = (
+            ({"success": True}, "✓ Read event-brief.txt"),
+            ({"error": "The file is locked."},
+             "✗ Update event-brief.txt — The file is locked."),
+        )
+        for result, expected in cases:
+            with self.subTest(expected=expected):
+                messages = [
+                    {"role": "system", "content": ""},
+                    {"role": "user", "content": "Update the event brief."},
+                ]
+                tool_name = "read_text_file" if result.get("success") else "write_text_file"
+                reply = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "function": {
+                            "name": tool_name,
+                            "arguments": {
+                                "path": r"C:\Users\test\Desktop\event-brief.txt",
+                            },
+                        }
+                    }],
+                }
+                output = io.StringIO()
+                with patch.object(agent, "ask_qwen", side_effect=[
+                        reply, {"role": "assistant", "content": "Finished."}]):
+                    with patch.object(agent, "execute_tool", return_value=result):
+                        with contextlib.redirect_stdout(output):
+                            agent.process_message(messages)
+
+                self.assertIn(expected, output.getvalue())
+                self.assertNotIn(r"C:\Users\test", output.getvalue())
+                self.assertNotIn('"path"', output.getvalue())
+
+    def test_goal_progress_labels_are_shortened(self):
+        description = agent.short_goal_description(
+            "Update the volunteer event brief by changing the location, "
+            "adding an accessibility section, and checking the final contents."
+        )
+
+        self.assertLessEqual(len(description), 100)
+        self.assertTrue(description.endswith("…"))
+
     def test_empty_stream_logs_safe_response_metadata(self):
         chunks = [
             {"message": {"thinking": "private reasoning"}, "done": False},

@@ -121,7 +121,10 @@ def failed_results(new_messages):
             if name in ("create_text_file", "write_text_file", "edit_file"):
                 name = "write"
             latest[name] = message["content"]
-    return [content for content in latest.values() if '"error":' in content]
+    return [
+        content for content in latest.values()
+        if '"error":' in content or '"success":false' in content
+    ]
 
 
 def drop_filler(goal, steps):
@@ -176,6 +179,14 @@ def script_output(new_messages):
             if match:
                 found.append(json.loads(match.group(1)).strip())
     return [text for text in found if text]
+
+
+def short_goal_description(step, limit=100):
+    """Keep completed goal-step labels concise in the terminal."""
+    description = " ".join(str(step).split())
+    if len(description) > limit:
+        return description[:limit - 1].rstrip() + "…"
+    return description
 
 
 def run_goal(goal, messages, saved_goal=None):
@@ -285,19 +296,20 @@ def run_goal(goal, messages, saved_goal=None):
                           if last["role"] == "assistant" else "")
             declined = any(DECLINED["error"] in result for result in tool_results)
             broken = bool(failed_results(messages[start:]))
+            description = short_goal_description(step)
             if (not tool_results or declined or broken or not answer
                     or answer == EMPTY_RESPONSE_FAILURE
                     or answer.upper().startswith("FAILED")):
                 reason = f"Stopped at step {number}; later steps were not run."
                 local_state.set_goal_status(goal_id, "paused", reason)
-                print(f"  ✗ {step}")
                 errors = failed_results(messages[start:])
                 why = errors[-1][:300] if errors else answer[:300] or "No action was taken."
-                print(f"    {why}\n  {reason} Resume with /goal resume.")
+                print(f"  ✗ {description} — {' '.join(why.split())[:180]}")
+                print(f"    {reason} Resume with /goal resume.")
                 break
             local_state.complete_goal_step(goal_id, index)
             done.append(f"step {number}: {answer[:300]}")
-            print(f"  ✓ {step}")
+            print(f"  ✓ {description}")
             for text in script_output(messages[start:]):
                 print("    " + text.replace("\n", "\n    "))
         else:
