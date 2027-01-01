@@ -880,8 +880,13 @@ class ToolRoutingTests(unittest.TestCase):
                                     tool_reply,
                                     {"role": "assistant", "content": "Created it."},
                             ]) as ask:
-                                with patch.object(agent, "execute_tool", return_value={
-                                        "success": True, "path": str(path)}):
+                                def create_file(name, arguments):
+                                    self.assertEqual(name, "create_text_file")
+                                    path.write_text(arguments["content"], encoding="utf-8")
+                                    return {"success": True, "path": str(path)}
+
+                                with patch.object(agent, "execute_tool",
+                                                  side_effect=create_file):
                                     with patch.object(agent, "AUTONOMOUS", True):
                                         with contextlib.redirect_stdout(io.StringIO()):
                                             agent.run_goal(
@@ -895,6 +900,117 @@ class ToolRoutingTests(unittest.TestCase):
         self.assertTrue(all("unrelated roster.csv" not in prompt
                             for prompt in prompts))
         self.assertEqual(messages[0]["content"], "original system")
+
+    def test_goal_does_not_complete_when_file_postcondition_is_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "missing.txt"
+            messages = [{"role": "system", "content": ""}]
+            database = root / "state.sqlite3"
+
+            def claim_success(current_messages):
+                current_messages.extend([
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "function": {
+                                "name": "create_text_file",
+                                "arguments": {
+                                    "path": str(path), "content": "expected",
+                                },
+                            }
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_name": "create_text_file",
+                        "content": json.dumps({
+                            "success": True, "path": str(path),
+                        }),
+                    },
+                    {"role": "assistant", "content": "Created the file."},
+                ])
+
+            output = io.StringIO()
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                with patch.object(agent, "make_plan", return_value=[
+                        f"Create {path} containing expected."]):
+                    with patch.object(agent, "process_message",
+                                      side_effect=claim_success):
+                        with patch.object(agent, "AUTONOMOUS", True):
+                            with contextlib.redirect_stdout(output):
+                                agent.run_goal("Create the file", messages)
+                saved = agent.local_state.list_goals()
+
+        self.assertFalse(path.exists())
+        self.assertEqual(saved[0]["status"], "paused")
+        self.assertEqual(saved[0]["next_step"], 0)
+        self.assertIn("resulting file is missing", output.getvalue())
+
+    def test_goal_csv_outcome_requires_requested_row(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "roster.csv"
+            arguments = {
+                "path": str(path), "values": ["Jordan Lee", "Events"],
+            }
+            messages = [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "function": {
+                            "name": "append_csv_row", "arguments": arguments,
+                        }
+                    }],
+                },
+                {
+                    "role": "tool",
+                    "tool_name": "append_csv_row",
+                    "content": json.dumps({
+                        "success": True, "path": str(path),
+                    }),
+                },
+            ]
+            path.write_text(
+                "Name,Role\nJordan Lee,Events\n", encoding="utf-8"
+            )
+            self.assertEqual(agent.goal_outcome_problem(messages), "")
+
+            path.write_text("Name,Role\n", encoding="utf-8")
+            self.assertIn(
+                "requested CSV row is missing",
+                agent.goal_outcome_problem(messages),
+            )
+
+    def test_goal_file_outcome_checks_requested_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "notes.txt"
+            path.write_text("different content", encoding="utf-8")
+            messages = [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "function": {
+                            "name": "create_text_file",
+                            "arguments": {
+                                "path": str(path), "content": "expected content",
+                            },
+                        }
+                    }],
+                },
+                {
+                    "role": "tool",
+                    "tool_name": "create_text_file",
+                    "content": json.dumps({
+                        "success": True, "path": str(path),
+                    }),
+                },
+            ]
+
+            self.assertIn(
+                "contents do not match",
+                agent.goal_outcome_problem(messages),
+            )
 
     def test_goal_plan_rejects_unrequested_file_actions(self):
         problem = agent.plan_problem(
@@ -1132,14 +1248,16 @@ class ToolRoutingTests(unittest.TestCase):
         self.assertIn("Tesseract OCR is optional", result["error"])
 
     def test_eval_harness_checks_routing_without_executing_tools(self):
+        cases_path = Path(agent.__file__).with_name("eval_cases.json")
+        cases = json.loads(cases_path.read_text(encoding="utf-8"))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            status = agent.run_evaluations(
-                Path(agent.__file__).with_name("eval_cases.json")
-            )
+            status = agent.run_evaluations(cases_path)
 
         self.assertEqual(status, 0, output.getvalue())
-        self.assertIn("13/13 routing cases passed", output.getvalue())
+        self.assertIn(
+            f"{len(cases)}/{len(cases)} routing cases passed", output.getvalue()
+        )
 
     def test_model_eval_inspects_calls_without_executing_them(self):
         with tempfile.TemporaryDirectory() as temporary:

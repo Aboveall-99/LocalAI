@@ -59,5 +59,55 @@
     "prompt": "Show my current GPU usage",
     "expected_tools": ["gpu_usage"],
     "excluded_tools": ["system_usage", "top_processes"]
+  },
+  {
+    "prompt": "Could you tell me how much video memory my graphics card is using?",
+    "expected_tools": ["gpu_usage"],
+    "excluded_tools": ["system_usage", "top_processes"]
+  },
+  {
+    "prompt": "I'm curious how much GPU memory I'm using right now.",
+    "expected_tools": ["gpu_usage"],
+    "excluded_tools": ["system_usage", "top_processes"]
+  },
+  {
+    "prompt": "Show me how much RAM and CPU I'm using.",
+    "expected_tools": ["system_usage"],
+    "excluded_tools": ["gpu_usage", "top_processes", "process_details", "end_process"]
+  },
+  {
+    "prompt": "What buttons are available in Visual Studio Code?",
+    "expected_tools": ["inspect_controls"],
+    "excluded_tools": ["act_on_control", "type_text", "click_at", "press_keys"]
+  },
+  {
+    "prompt": "Can you tell me which controls are visible in Notepad?",
+    "expected_tools": ["inspect_controls"],
+    "excluded_tools": ["act_on_control", "type_text", "click_at", "press_keys"]
+  },
+  {
+    "prompt": "Please inspect the visible buttons in Notepad.",
+    "expected_tools": ["inspect_controls"],
+    "excluded_tools": ["act_on_control", "type_text", "click_at", "press_keys"]
+  },
+  {
+    "prompt": "Could you look up the latest Python version online?",
+    "expected_tools": ["web_search"],
+    "excluded_tools": ["search_filesystem", "system_usage", "gpu_usage"]
+  },
+  {
+    "prompt": "What's the current price of an RTX 5090?",
+    "expected_tools": ["web_search"],
+    "excluded_tools": ["system_usage", "gpu_usage"]
+  },
+  {
+    "prompt": "Could you append a record to C:\\data\\roster.csv with Jordan, Events, Yes?",
+    "expected_tools": ["append_csv_row"],
+    "excluded_tools": ["create_text_file", "write_text_file", "search_filesystem"]
+  },
+  {
+    "prompt": "Read C:\\data\\metrics.csv and summarize the CPU usage column.",
+    "expected_tools": ["read_text_file"],
+    "excluded_tools": ["system_usage", "gpu_usage"]
   }
 ]

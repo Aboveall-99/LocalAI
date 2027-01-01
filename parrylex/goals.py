@@ -268,6 +268,173 @@ def short_goal_description(step, limit=100):
     return description
 
 
+GOAL_FILE_MUTATIONS = {
+    "create_directory", "create_text_file", "write_text_file", "edit_file",
+    "create_placeholder_png", "append_csv_row", "delete_file",
+    "delete_directory", "copy_file", "move_file", "rename_file",
+    "create_zip", "extract_zip",
+}
+GOAL_WRITE_TOOLS = {"create_text_file", "write_text_file", "edit_file"}
+
+
+def goal_tool_outcomes(messages):
+    """Pair tool results with calls, keeping the latest result per operation."""
+    pending = []
+    latest = {}
+    for message in messages:
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls", []):
+                function = call.get("function", {})
+                arguments = function.get("arguments") or {}
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except json.JSONDecodeError:
+                        arguments = {}
+                pending.append((
+                    function.get("name", ""),
+                    arguments if isinstance(arguments, dict) else {},
+                ))
+        elif message.get("role") == "tool":
+            name = message.get("tool_name", "")
+            match = next(
+                (index for index, call in enumerate(pending)
+                 if not name or call[0] == name),
+                None,
+            )
+            arguments = pending.pop(match)[1] if match is not None else {}
+            key = "write" if name in GOAL_WRITE_TOOLS else name
+            try:
+                result = json.loads(message.get("content", ""))
+            except (json.JSONDecodeError, TypeError):
+                result = None
+            signature = json.dumps(arguments, sort_keys=True, default=str)
+            latest[(key, signature)] = (name, arguments, result)
+    return list(latest.values())
+
+
+def goal_outcome_problem(messages):
+    """Check postconditions for common file changes before completing a step."""
+    for name, arguments, result in goal_tool_outcomes(messages):
+        if name not in GOAL_FILE_MUTATIONS:
+            continue
+        if not isinstance(result, dict):
+            return f"{name} returned no structured result."
+        error = tool_result_error(result)
+        if error:
+            return f"{name} reported failure: {error}"
+        if name == "move_file" and "*" in str(arguments.get("source", "")):
+            moved = result.get("moved")
+            if not isinstance(moved, list) or not moved:
+                return "No matching files were reported as moved."
+            try:
+                pattern = resolve_path_parent(arguments["source"])
+                destination = resolve_path(arguments["destination"])
+                if any(
+                    not (destination / item).exists()
+                    or (pattern.parent / item).exists()
+                    for item in moved
+                ):
+                    return "One or more matching files remain at the source."
+            except (KeyError, OSError, TypeError, ValueError) as error:
+                return f"Could not verify moved files: {error}"
+            continue
+        if result.get("success") is not True:
+            return f"{name} did not report a successful operation."
+
+        fields = {
+            "create_directory": ("path",),
+            "create_text_file": ("path",),
+            "write_text_file": ("path",),
+            "edit_file": ("path",),
+            "create_placeholder_png": ("path",),
+            "append_csv_row": ("path",),
+            "delete_file": ("deleted", "path"),
+            "delete_directory": ("deleted", "path"),
+            "copy_file": ("destination",),
+            "move_file": ("destination",),
+            "rename_file": ("new_path",),
+            "create_zip": ("archive",),
+            "extract_zip": ("destination",),
+        }
+        path_value = next(
+            (result.get(field) for field in fields[name]
+             if isinstance(result.get(field), str) and result[field].strip()),
+            None,
+        )
+        if path_value is None:
+            fallback_field = "path" if name not in {
+                "copy_file", "move_file", "extract_zip"
+            } else "destination"
+            path_value = arguments.get(fallback_field)
+        if not isinstance(path_value, str) or not path_value.strip():
+            return f"{name} did not identify the affected path."
+
+        path = Path(path_value)
+        try:
+            if name in {"delete_file", "delete_directory"}:
+                if path.exists():
+                    return f"The deleted path still exists: {path}"
+            elif name == "create_directory":
+                if not path.is_dir():
+                    return f"The created folder is missing: {path}"
+            elif name == "create_zip":
+                if not path.is_file() or not zipfile.is_zipfile(path):
+                    return f"The resulting ZIP archive is missing or invalid: {path}"
+            elif name == "extract_zip":
+                if not path.is_dir():
+                    return f"The extraction folder is missing: {path}"
+            elif name in {"copy_file", "move_file", "rename_file"}:
+                if not path.exists():
+                    return f"The resulting path is missing: {path}"
+            elif not path.is_file():
+                return f"The resulting file is missing: {path}"
+            elif name in {"create_text_file", "write_text_file"}:
+                expected = arguments.get("content")
+                if isinstance(expected, str) and path.read_bytes().decode(
+                        "utf-8") != expected:
+                    return f"The resulting file contents do not match: {path}"
+            elif name == "edit_file":
+                content = path.read_bytes().decode("utf-8")
+                old_text = str(arguments.get("old_text", ""))
+                new_text = str(arguments.get("new_text", ""))
+                if new_text not in content or (
+                        old_text and old_text not in new_text
+                        and old_text in content):
+                    return f"The requested edit is not present in: {path}"
+            elif name == "create_placeholder_png":
+                data = path.read_bytes()
+                if (not data.startswith(b"\x89PNG\r\n\x1a\n")
+                        or len(data) < 24 or data[16:24] != struct.pack(">II", 1, 1)
+                        or not data.endswith(b"IEND\xaeB`\x82")):
+                    return f"The resulting PNG is invalid: {path}"
+            elif name == "append_csv_row":
+                with path.open(encoding="utf-8", newline="") as source:
+                    rows = list(csv.reader(source))
+                values = arguments.get("values")
+                if not isinstance(values, (list, tuple)):
+                    return "The requested CSV row values are invalid."
+                expected = [str(value) for value in values]
+                if expected not in rows[1:]:
+                    return f"The requested CSV row is missing: {path}"
+            elif name == "move_file":
+                source_value = arguments.get("source")
+                if source_value:
+                    source = resolve_path(source_value)
+                    if source.exists():
+                        return f"The moved source still exists: {source}"
+            elif name == "rename_file":
+                source_value = arguments.get("path")
+                if source_value and resolve_path(source_value).exists():
+                    return f"The renamed source still exists: {source_value}"
+        except (
+            OSError, UnicodeError, ValueError, TypeError, csv.Error,
+            zipfile.BadZipFile,
+        ) as error:
+            return f"Could not verify {name} output: {error}"
+    return ""
+
+
 def run_goal(goal, messages, saved_goal=None):
     global IN_GOAL, GOAL_STEP, GOAL_FAILED_CALLS
     if saved_goal:
@@ -388,12 +555,30 @@ def run_goal(goal, messages, saved_goal=None):
             # A failed action gets two more tries; only each tool's last result counts.
             for _ in range(STEP_RETRIES):
                 failed = failed_results(messages[start:])
-                if not failed or any(DECLINED["error"] in r for r in failed):
+                if any(DECLINED["error"] in r for r in failed):
                     break
                 if any("This exact tool call already failed." in r for r in failed):
                     break
+                outcome_problem = goal_outcome_problem(messages[start:])
+                if not failed and not outcome_problem:
+                    break
+                if (not failed and (
+                        not tool_results or not answer
+                        or answer == EMPTY_RESPONSE_FAILURE
+                        or answer.upper().startswith("FAILED"))):
+                    break
+                if failed:
+                    retry_instruction = (
+                        f"That failed: {failed[-1][-600:]}\nFix the cause and "
+                    )
+                else:
+                    retry_instruction = (
+                        f"That outcome could not be verified: {outcome_problem}\n"
+                        "Inspect the current state and correct it without repeating "
+                        "a change that already succeeded. "
+                    )
                 messages.append({"role": "user", "content":
-                                 f"That failed: {failed[-1][-600:]}\nFix the cause and "
+                                 retry_instruction +
                                  f"call the tool again now, for this step: {step}"})
                 retry_start = len(messages)
                 run_quietly(lambda: process_message(messages))
@@ -406,14 +591,18 @@ def run_goal(goal, messages, saved_goal=None):
                           if last["role"] == "assistant" else "")
             declined = any(DECLINED["error"] in result for result in tool_results)
             broken = bool(failed_results(messages[start:]))
+            outcome_problem = goal_outcome_problem(messages[start:])
             description = short_goal_description(step)
-            if (not tool_results or declined or broken or not answer
+            if (not tool_results or declined or broken or outcome_problem or not answer
                     or answer == EMPTY_RESPONSE_FAILURE
                     or answer.upper().startswith("FAILED")):
                 reason = f"Stopped at step {number}; later steps were not run."
                 local_state.set_goal_status(goal_id, "paused", reason)
                 errors = failed_results(messages[start:])
-                why = errors[-1][:300] if errors else answer[:300] or "No action was taken."
+                why = (
+                    errors[-1][:300] if errors else
+                    outcome_problem or answer[:300] or "No action was taken."
+                )
                 print(f"  ✗ {description} — {' '.join(why.split())[:180]}")
                 print(f"    {reason} Resume with /goal resume.")
                 break

@@ -390,11 +390,16 @@ def select_tools(messages):
     if requires_web_search(recent):
         wanted = {"web_search"}
         return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
-    if requires_gpu_usage(recent):
-        wanted = {"gpu_usage"}
+    if not refers_to_local_data(recent):
+        if requires_gpu_usage(recent):
+            wanted = {"gpu_usage"}
+            if requires_system_usage(recent):
+                wanted.add("system_usage")
+            return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
         if requires_system_usage(recent):
-            wanted.add("system_usage")
-        return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
+            return [t for t in TOOLS if t["function"]["name"] in {
+                "system_usage",
+            } | ALWAYS]
     if is_csv_row_update_request(recent):
         return csv_row_tools(recent, include_plan=True)
 
@@ -419,6 +424,11 @@ def select_tools(messages):
             continue
         if re.search(rf"(?<!\w)(?:{pattern})(?!\w)", recent, re.IGNORECASE):
             wanted |= set(names.split())
+    if refers_to_local_data(recent):
+        wanted.difference_update({
+            "system_usage", "top_processes", "process_details", "end_process",
+            "gpu_usage",
+        })
     if re.search(r"(?:[A-Z]:[\\/]|\\\\)", recent, re.IGNORECASE):
         wanted.add("open_path")
         path_launch = re.match(
@@ -469,7 +479,11 @@ def select_tools(messages):
         )
         wanted.add("copy_file")
     inspect_only = (
-        re.search(r"\binspect\b.*\bcontrols?\b", recent, re.IGNORECASE)
+        re.search(
+            r"\b(?:inspect|show|list|view|see|what|which)\b.{0,60}"
+            r"\b(?:controls?|buttons?)\b",
+            recent, re.IGNORECASE,
+        )
         and not re.search(
             r"\b(?:click|double.?click|type|press|scroll|select|choose|fill|invoke)\b",
             recent, re.IGNORECASE,
@@ -493,17 +507,20 @@ def select_tools(messages):
     return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
 
 
-def requires_web_search(text):
-    """Identify factual or time-sensitive questions that need web evidence."""
-    text = str(text)
-    local_data = re.search(
+def refers_to_local_data(text):
+    return bool(re.search(
         r"\b(?:csv|tsv|xlsx|xls|spreadsheet|dataset|dataframe|table|"
         r"local (?:file|files|data)|file|folder|directory|column|row)\b|"
         r"[A-Z]:[\\/]|\\\\",
-        text,
+        str(text),
         re.IGNORECASE,
-    )
-    if local_data:
+    ))
+
+
+def requires_web_search(text):
+    """Identify factual or time-sensitive questions that need web evidence."""
+    text = str(text)
+    if refers_to_local_data(text):
         return False
     local_metrics = re.search(
         r"\b(?:usage|using|uses|consuming|process(?:es)?)\b.{0,40}"
@@ -554,7 +571,16 @@ def requires_gpu_usage(text):
 
 
 def requires_system_usage(text):
-    return bool(re.search(r"\b(?:cpu|ram|disk)\b", str(text), re.IGNORECASE))
+    has_resource = re.search(
+        r"\b(?:cpu|processor|ram|disk|system memory)\b",
+        str(text), re.IGNORECASE,
+    )
+    has_metric = re.search(
+        r"\b(?:usage|using|used|load|utili[sz]ation|percent(?:age)?|"
+        r"in use|busy|overloaded)\b",
+        str(text), re.IGNORECASE,
+    )
+    return bool(has_resource and has_metric)
 
 # ============================================================
 # TOOL DEFINITIONS (kept short: they are sent on every request)

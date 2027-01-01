@@ -53,7 +53,7 @@ flowchart LR
 - **Cached app discovery** combines Start-menu apps and shortcuts to reduce repeated lookup time.
 - **Streaming responses** show text as it is generated.
 - **Context control** trims older history and tool output.
-- **Plan checks** reject common mistakes, keep plans scoped to the current goal, and retry tool-less steps with a request for verification.
+- **Plan checks** keep work scoped to the current goal, retry failed steps, and verify file-system postconditions before marking common file changes complete.
 
 ## ⚡ Quick start
 
@@ -108,7 +108,8 @@ SQLite index is stored under `%LOCALAPPDATA%\Parrylex`; clear it with
 `python agent.py index clear`. Saved goals and undo records use the same local
 application-data directory.
 
-`eval` checks deterministic tool routing without calling the model. Use
+`eval` checks deterministic tool routing against both direct and paraphrased
+natural-language requests without calling the model. Use
 `python agent.py eval --model` to ask the local model for tool calls and compare
 them to the same cases; predicted calls are inspected but never executed. Add
 cases to `eval_cases.json` with `prompt`, `expected_tools`, and optional
