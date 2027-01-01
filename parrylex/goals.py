@@ -488,6 +488,53 @@ def persist_goal_failures(goal_id, step_index, messages):
         )
 
 
+SAVE_RESULT_STEP = re.compile(
+    r"\s*(?:save|export)\s+(?:the\s+)?(?:(?:converted|resulting|final|new)\s+)?"
+    r"(?:pdf|docx|csv|xlsx|document|file)\b(?!.*\b(?:add|append|edit|update)\b)",
+    re.IGNORECASE)
+
+
+def step_destination(step):
+    """The file a step says it will produce, or "" when that is not clear."""
+    named = re.search(r"\b(?:to|as|into)\s+(?:(?:a|the)\s+)?['\"]?([\w-]+\.[A-Za-z0-9]{1,5})\b",
+                      step, re.IGNORECASE)
+    if named:
+        return named.group(1).casefold()
+    names = file_mentions(step)
+    if len(names) == 1 and re.match(r"\s*(?:create|write|generate|save)\b", step, re.IGNORECASE):
+        return next(iter(names)).casefold()
+    return ""
+
+
+def changed_files(messages):
+    """Paths that successful file tools reported writing."""
+    found = []
+    for name, _, result in goal_tool_outcomes(messages):
+        if (name in GOAL_FILE_MUTATIONS and isinstance(result, dict)
+                and result.get("success") is True):
+            found += [result[key] for key in ("path", "destination", "new_path", "archive")
+                      if isinstance(result.get(key), str)]
+    return found
+
+
+def file_name(path):
+    return re.split(r"[\\/]", path)[-1].casefold()
+
+
+def already_produced(step, goal, messages):
+    """True for a "save the result" step whose file this goal has already made."""
+    wanted = step_destination(step)
+    if not wanted or not SAVE_RESULT_STEP.match(step):
+        return False
+    begin = next((index for index, message in enumerate(messages)
+                  if message.get("role") == "user"
+                  and str(message.get("content", "")).startswith(f"Goal: {goal}\n")), None)
+    if begin is None:
+        return False
+    return any(file_name(path) == wanted and Path(path).is_file()
+               for path in changed_files(messages[begin:]))
+
+
 def drop_filler(goal, steps):
     """Remove closing "verify it worked" steps unless the goal asked for them."""
     if re.search(r"\b(verify|check|ensure|confirm)\b", goal, re.IGNORECASE):
@@ -500,6 +547,9 @@ def drop_filler(goal, steps):
         if empty and any("script" in later.lower() and empty.group(1) in later
                          for later in steps[index + 1:]):
             continue                          # the script creates this file itself
+        if (SAVE_RESULT_STEP.match(step)
+                and any("convert" in earlier.lower() for earlier in kept)):
+            continue                          # the conversion already saves it
         kept.append(step)
     return kept
 
@@ -634,6 +684,12 @@ def goal_outcome_problem(messages, step="", goal=""):
     if (file_change_requested
             and not called_tools.intersection(GOAL_FILE_MUTATIONS)):
         return "The step requested a file change but called no file-changing tool."
+
+    wanted = step_destination(str(step))
+    written = changed_files(messages)
+    if wanted and written and "run_code" not in called_tools:
+        if wanted not in {file_name(path) for path in written}:
+            return f"The step names {wanted}, but a different file was changed."
 
     runtime = sys.modules.get("agent") or sys.modules.get("__main__")
     paths_module = getattr(runtime, "_paths", None) if runtime else None
@@ -938,6 +994,11 @@ def run_goal(goal, messages, saved_goal=None, automatic_resume_count=0):
                 )
                 started = time.monotonic()
             local_state.begin_goal_step(goal_id, index)
+            if already_produced(step, goal, messages):
+                local_state.complete_goal_step(goal_id, index)
+                done.append(f"step {number}: the file was already created")
+                print(f"  ✓ {short_goal_description(step)}")
+                continue
             GOAL_FAILED_CALLS.clear()
             GOAL_FAILED_CALLS.update(
                 failure["signature"]

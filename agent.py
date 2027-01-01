@@ -388,7 +388,23 @@ FALLBACK_TOOLS = {
 }
 
 
+TEXT_WRITERS = {"create_text_file", "write_text_file", "append_csv_row",
+                "create_placeholder_png"}
+
+
 def select_tools(messages):
+    """Offer no plain-text writers when the request only names Office or PDF files."""
+    tools = _select_tools(messages)
+    latest = GOAL_STEP or next((str(m.get("content", "")) for m in reversed(messages)
+                                if m.get("role") == "user"), "")
+    if (re.search(r"\.(?:xlsx|docx|pdf)\b", latest, re.IGNORECASE)
+            and not re.search(r"\.(?:txt|csv|md|json|py|html)\b|\btext file\b",
+                              latest, re.IGNORECASE)):
+        tools = [t for t in tools if t["function"]["name"] not in TEXT_WRITERS]
+    return tools
+
+
+def _select_tools(messages):
     """Select a focused tool set, retaining context for short follow-up requests."""
     if GOAL_STEP:
         return goal_tools(GOAL_STEP)

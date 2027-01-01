@@ -11,6 +11,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -223,7 +224,14 @@ def write_text_file(path, content, overwrite=True):
     if file_path.is_dir():
         return {"error": "That path is a folder."}
     if file_path.suffix.lower() in BINARY_FILE_EXTENSIONS:
-        return {"error": f"{file_path.suffix} is a binary file format; writing text would not create a valid file. Use a valid source file with copy_file."}
+        tool_name = {".xlsx": "write_excel_workbook (path, sheet, rows as a list of lists)",
+                     ".docx": "write_word_document (path, content)",
+                     ".pdf": "write_pdf_document (path, pages as a list of text)"
+                     }.get(file_path.suffix.lower())
+        advice = (f"Call {tool_name} instead." if tool_name
+                  else "Use a valid source file with copy_file.")
+        return {"error": f"{file_path.suffix} is a binary file format; writing text would "
+                         f"not create a valid file. {advice}"}
     if is_system(file_path):
         return {"error": f"Refusing to change a system file: {file_path}"}
     existed = file_path.exists()
@@ -233,7 +241,9 @@ def write_text_file(path, content, overwrite=True):
             return {"error": "File too large to rewrite safely. Use edit_file."}
         if not overwrite:
             return {"error": "File already exists. Use write_text_file to replace it."}
-        if GOAL_STEP:
+        # Read the live value: this module's copy of GOAL_STEP goes stale.
+        runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+        if getattr(runtime, "GOAL_STEP", ""):
             old = file_path.read_bytes().decode("utf-8", errors="replace").strip()
             if "\n" in old and old.replace("\r", "") not in str(content).replace("\r", ""):
                 return {"error": "That would erase data in this file. Include every "
@@ -1057,6 +1067,8 @@ def write_excel_workbook(path, sheet, rows, start_cell="A1"):
         else Workbook()
     )
     try:
+        if not file_path.is_file():
+            workbook.active.title = sheet_name     # no extra blank "Sheet"
         if sheet_name in workbook.sheetnames:
             worksheet = workbook[sheet_name]
         else:
@@ -1138,7 +1150,8 @@ def write_word_document(path, content):
     if not isinstance(content, str):
         return {"error": "Document content must be text."}
     document = Document()
-    document.add_paragraph(content)
+    for line in content.splitlines() or [""]:
+        document.add_paragraph(line)
     result = _write_document_output(file_path, document.save)
     if result.get("success"):
         result["paragraph_count"] = len(document.paragraphs)
@@ -1319,7 +1332,8 @@ def convert_document(source, destination, sheet=""):
     elif (source_ext, target_ext) == (".txt", ".docx"):
         content = source_path.read_text(encoding="utf-8-sig")
         document = Document()
-        document.add_paragraph(content)
+        for line in content.splitlines() or [""]:
+            document.add_paragraph(line)
         result = _write_document_output(target, document.save)
     elif (source_ext, target_ext) == (".xlsx", ".csv"):
         workbook = load_workbook(source_path, read_only=True, data_only=False)
