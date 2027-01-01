@@ -50,6 +50,10 @@ KEEP_ALIVE = "30m"
 MAX_TOOL_ROUNDS = 10
 MAX_TOOL_CHARS = 6000       # most tool output the model sees per call
 MAX_HISTORY_TURNS = 4       # past requests kept in memory
+EMPTY_RESPONSE_FAILURE = (
+    "I couldn't complete the request because the model returned an empty "
+    "response twice. I can't confirm the request is complete."
+)
 SEARCH_TIME_LIMIT = 30      # seconds
 LARGEST_TIME_LIMIT = 180    # seconds
 COMMAND_TIME_LIMIT = 120    # seconds
@@ -429,6 +433,15 @@ def select_tools(messages):
 def requires_web_search(text):
     """Identify factual or time-sensitive questions that need web evidence."""
     text = str(text)
+    local_data = re.search(
+        r"\b(?:csv|tsv|xlsx|xls|spreadsheet|dataset|dataframe|table|"
+        r"local (?:file|files|data)|file|folder|directory|column|row)\b|"
+        r"[A-Z]:[\\/]|\\\\",
+        text,
+        re.IGNORECASE,
+    )
+    if local_data:
+        return False
     local_metrics = re.search(
         r"\b(?:usage|using|uses|consuming|process(?:es)?)\b.{0,40}"
         r"\b(?:cpu|ram|memory|gpu|vram|disk)\b|"
@@ -673,7 +686,26 @@ def execute_tool(name, arguments):
             arguments = {k: v for k, v in arguments.items() if k in sig.parameters}
         if not approved_after_web(name, arguments):
             return DECLINED
-        return func(**arguments)
+        result = func(**arguments)
+        artifact_fields = {
+            "create_directory": (("path", "folder"),),
+            "create_text_file": (("path", "file"),),
+            "write_text_file": (("path", "file"),),
+            "edit_file": (("path", "file"),),
+            "create_placeholder_png": (("path", "file"),),
+            "copy_file": (("destination", "file"),),
+            "move_file": (("destination", "file"),),
+            "rename_file": (("new_path", "file"),),
+            "create_zip": (("archive", "file"),),
+            "extract_zip": (("destination", "folder"),),
+        }
+        if (name in artifact_fields and isinstance(result, dict)
+                and result.get("success") is True and "error" not in result):
+            for field, kind in artifact_fields[name]:
+                path = result.get(field)
+                if isinstance(path, str) and path.strip():
+                    local_state.record_artifact(path, kind, name)
+        return result
     except Exception as error:
         return {"error": f"{type(error).__name__}: {error}"}
 
@@ -741,6 +773,7 @@ def ask_qwen(messages):
                "options": OPTIONS}
     content, calls, final = "", [], {}
     displayed = False
+    reasoning_present = False
 
     with post(payload) as response:
         for line in response:
@@ -748,6 +781,9 @@ def ask_qwen(messages):
             if "error" in chunk:
                 raise RuntimeError(chunk["error"])
             message = chunk.get("message", {})
+            reasoning_present = (
+                reasoning_present or "thinking" in message or "reasoning" in message
+            )
             piece = message.get("content", "")
             if piece:
                 content += piece
@@ -778,6 +814,14 @@ def ask_qwen(messages):
               f"{final.get('prompt_eval_count', 0)} prompt tokens]")
     if final.get("done_reason") == "length":
         print("  [Reply hit a length limit and may be incomplete.]")
+    if not content.strip() and not calls:
+        print(
+            "  [Empty response metadata: "
+            f"done_reason={final.get('done_reason', 'unknown')}, "
+            f"prompt_tokens={final.get('prompt_eval_count', 0)}, "
+            f"response_tokens={final.get('eval_count', 0)}, "
+            f"reasoning_field_present={reasoning_present}]"
+        )
 
     reply = {"role": "assistant", "content": content}
     if calls:
@@ -977,11 +1021,12 @@ def process_message(messages):
             retried = True
             print("  [Empty reply, trying once more...]")
             messages.append({"role": "system", "content":
-                             "Your last response was empty. Reply briefly or call the "
-                             "appropriate tool; never return an empty message."})
+                             "The last response contained no text and no tool calls. "
+                             "Retry the user's latest request: call the needed tool or "
+                             "give a concise response. If you cannot do it, say so "
+                             "clearly. Do not claim success without a successful tool "
+                             "result."})
             continue
-        if not calls and not message["content"].strip() and recover_empty_request(messages):
-            return
         messages.append(message)
         promised = re.search(r"\b(let me|i will|i'll)\s+(now\s+)?(check|look|search|find|"
                              r"get|list)\b[^?]{0,80}$", message["content"].strip(),
@@ -993,7 +1038,9 @@ def process_message(messages):
             continue
         if not calls:
             if not message["content"].strip():
-                print("\nParrylex: [Empty model response]")
+                response = EMPTY_RESPONSE_FAILURE
+                print("\nParrylex: " + response)
+                messages.append({"role": "assistant", "content": response})
             return
 
         for call in calls:

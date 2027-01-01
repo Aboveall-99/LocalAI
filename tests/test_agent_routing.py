@@ -42,6 +42,12 @@ class ToolRoutingTests(unittest.TestCase):
     def test_local_usage_questions_do_not_require_web_search(self):
         self.assertNotIn("web_search", selected_tools("Show my current GPU usage"))
 
+    def test_local_csv_analysis_does_not_require_web_search(self):
+        request = "Analyze C:\\data\\sales.csv and tell me the best-performing region"
+
+        self.assertFalse(agent.requires_web_search(request))
+        self.assertNotIn("web_search", selected_tools(request))
+
     def test_gpu_only_usage_routes_to_the_dedicated_tool(self):
         self.assertEqual(
             selected_tools("Show my current GPU usage") - {"plan_task"},
@@ -194,7 +200,7 @@ class ToolRoutingTests(unittest.TestCase):
         self.assertEqual(chunks, [b"IHDR", b"IDAT", b"IEND"])
         self.assertEqual(zlib.decompress(pixels), b"\x00\x00\x00\x00\x00")
 
-    def test_empty_inspection_response_uses_read_only_fallback(self):
+    def test_empty_inspection_response_reports_failure_without_fallback(self):
         messages = [
             {"role": "system", "content": ""},
             {"role": "user", "content":
@@ -202,14 +208,13 @@ class ToolRoutingTests(unittest.TestCase):
         ]
         with patch.object(agent, "ask_qwen", return_value={
                 "role": "assistant", "content": ""}):
-            with patch.object(agent, "execute_tool", return_value={
-                    "window": "Visual Studio Code", "controls": []}) as execute:
+            with patch.object(agent, "execute_tool") as execute:
                 with contextlib.redirect_stdout(io.StringIO()):
                     agent.process_message(messages)
 
-        execute.assert_called_once_with(
-            "inspect_controls", {"window": "Visual Studio Code"}
-        )
+        execute.assert_not_called()
+        self.assertIn("empty response twice", messages[-1]["content"])
+        self.assertIn("can't confirm the request is complete", messages[-1]["content"])
 
     def test_empty_memory_response_saves_explicit_preference(self):
         messages = [
@@ -266,7 +271,7 @@ class ToolRoutingTests(unittest.TestCase):
             self.assertTrue(handled)
             self.assertEqual(path.read_text(encoding="utf-8"), "violet comet 7419")
 
-    def test_goal_completes_text_creation_after_empty_model_replies(self):
+    def test_goal_pauses_after_repeated_empty_model_replies(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             path = root / "marker.txt"
@@ -277,15 +282,50 @@ class ToolRoutingTests(unittest.TestCase):
                               root / "state.sqlite3"):
                 with patch.object(agent, "make_plan", return_value=[step]):
                     with patch.object(agent, "ask_qwen", return_value={
-                            "role": "assistant", "content": ""}):
+                            "role": "assistant", "content": ""}) as ask:
                         with patch.object(agent, "AUTONOMOUS", True):
                             with patch.object(agent, "WEB_TAINTED", False):
                                 with contextlib.redirect_stdout(io.StringIO()):
                                     agent.run_goal("Create the marker", messages)
                 saved = agent.local_state.list_goals()
 
-            self.assertEqual(path.read_text(encoding="utf-8"), "goal recovery 7419")
-            self.assertEqual(saved[0]["status"], "completed")
+            self.assertFalse(path.exists())
+            self.assertEqual(saved[0]["status"], "paused")
+            self.assertEqual(ask.call_count, 2)
+
+    def test_goal_does_not_complete_after_tool_then_repeated_empty_replies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "marker.txt"
+            messages = [{"role": "system", "content": ""}]
+            step = f"Create {path} containing a marker"
+            tool_reply = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "function": {
+                        "name": "create_text_file",
+                        "arguments": {"path": str(path), "content": "marker"},
+                    }
+                }],
+            }
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent, "make_plan", return_value=[step]):
+                    with patch.object(agent, "ask_qwen", side_effect=[
+                            tool_reply,
+                            {"role": "assistant", "content": ""},
+                            {"role": "assistant", "content": ""},
+                    ]):
+                        with patch.object(agent, "execute_tool", return_value={
+                                "success": True, "path": str(path)}):
+                            with patch.object(agent, "AUTONOMOUS", True):
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    agent.run_goal("Create the marker", messages)
+                saved = agent.local_state.list_goals()
+
+        self.assertEqual(saved[0]["status"], "paused")
+        self.assertEqual(saved[0]["next_step"], 0)
 
     def test_json_text_tool_call_is_suppressed_and_recovered(self):
         raw_call = json.dumps({
@@ -344,9 +384,70 @@ class ToolRoutingTests(unittest.TestCase):
 
         self.assertEqual(len(seen), 2)
         self.assertTrue(any(
-            "last response was empty" in item["content"]
+            "Retry the user's latest request" in item["content"]
             for item in seen[1] if item["role"] == "system"
         ))
+
+    def test_empty_stream_logs_safe_response_metadata(self):
+        chunks = [
+            {"message": {"thinking": "private reasoning"}, "done": False},
+            {"message": {"content": ""}, "done": True, "done_reason": "stop",
+             "prompt_eval_count": 12, "eval_count": 0},
+        ]
+
+        class Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def __iter__(self):
+                return iter(json.dumps(chunk).encode() + b"\n" for chunk in chunks)
+
+        messages = [{"role": "user", "content": "Say hello."}]
+        output = io.StringIO()
+        with patch.object(agent, "post", return_value=Stream()):
+            with contextlib.redirect_stdout(output):
+                reply = agent.ask_qwen(messages)
+
+        self.assertEqual(reply["content"], "")
+        self.assertIn("done_reason=stop", output.getvalue())
+        self.assertIn("prompt_tokens=12", output.getvalue())
+        self.assertIn("response_tokens=0", output.getvalue())
+        self.assertIn("reasoning_field_present=True", output.getvalue())
+        self.assertNotIn("private reasoning", output.getvalue())
+
+    def test_successful_file_output_is_persisted_in_system_context(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "students.csv"
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent, "approved_after_web", return_value=True):
+                    result = agent.execute_tool("create_text_file", {
+                        "path": str(path),
+                        "content": "name,grade\n",
+                    })
+                artifacts = agent.local_state.list_artifacts()
+                prompt = agent.build_system_prompt()["content"]
+
+        self.assertTrue(result["success"])
+        self.assertEqual(artifacts[0]["path"], str(path))
+        self.assertIn(str(path), prompt)
+
+    def test_planning_context_includes_recent_user_and_tool_results(self):
+        context = agent.planning_context([
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": "Create the sample CSV."},
+            {"role": "tool", "tool_name": "create_text_file",
+             "content": '{"success":true,"path":"C:\\\\data\\\\sample.csv"}'},
+            {"role": "assistant", "content": "Created sample.csv."},
+        ])
+
+        self.assertIn("Create the sample CSV.", context)
+        self.assertIn("create_text_file:", context)
+        self.assertIn("C:\\\\data\\\\sample.csv", context)
 
     def test_goal_retries_a_step_without_a_tool_for_verification(self):
         messages = [{"role": "system", "content": ""}]

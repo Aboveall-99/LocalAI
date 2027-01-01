@@ -50,6 +50,14 @@ def connect(db_path=None):
             undone_at TEXT
         )
     """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS artifacts (
+            path TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
     connection.commit()
     try:
         yield connection
@@ -191,6 +199,32 @@ def list_file_undo(limit=10, db_path=None):
         rows = connection.execute(
             "SELECT id, summary, created_at FROM file_undo "
             "WHERE undone_at IS NULL ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def record_artifact(path, kind, tool_name, db_path=None):
+    """Persist a path returned by a successful file-producing operation."""
+    path = str(path).strip()
+    if not path:
+        return
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO artifacts (path, kind, tool_name, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, "
+            "tool_name = excluded.tool_name, updated_at = excluded.updated_at",
+            (path, str(kind), str(tool_name), _timestamp()),
+        )
+
+
+def list_artifacts(limit=20, db_path=None):
+    limit = max(1, min(int(limit), 100))
+    with connect(db_path) as connection:
+        rows = connection.execute(
+            "SELECT path, kind, tool_name, updated_at FROM artifacts "
+            "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
             (limit,),
         ).fetchall()
     return [dict(row) for row in rows]
