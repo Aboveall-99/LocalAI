@@ -58,6 +58,17 @@ def connect(db_path=None):
             updated_at TEXT NOT NULL
         )
     """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS goal_failed_calls (
+            goal_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            signature TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            error TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (goal_id, step_index, signature)
+        )
+    """)
     connection.commit()
     try:
         yield connection
@@ -130,6 +141,32 @@ def complete_goal_step(goal_id, step_index, db_path=None):
             "status = 'running', last_error = '', updated_at = ? WHERE id = ?",
             (int(step_index) + 1, _timestamp(), goal_id),
         )
+        connection.execute(
+            "DELETE FROM goal_failed_calls WHERE goal_id = ? AND step_index = ?",
+            (goal_id, int(step_index)),
+        )
+
+
+def record_goal_failed_call(goal_id, step_index, signature, tool_name, error,
+                            db_path=None):
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO goal_failed_calls "
+            "(goal_id, step_index, signature, tool_name, error, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (str(goal_id), int(step_index), str(signature), str(tool_name),
+             str(error)[:500], _timestamp()),
+        )
+
+
+def list_goal_failed_calls(goal_id, step_index, db_path=None):
+    with connect(db_path) as connection:
+        rows = connection.execute(
+            "SELECT signature, tool_name, error FROM goal_failed_calls "
+            "WHERE goal_id = ? AND step_index = ? ORDER BY created_at, rowid",
+            (str(goal_id), int(step_index)),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def set_goal_status(goal_id, status, error="", db_path=None):

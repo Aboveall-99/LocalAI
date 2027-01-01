@@ -144,6 +144,60 @@ def edit_file(path, old_text, new_text):
     return {"success": True, "path": str(file_path), "backup": saved}
 
 
+def append_csv_row(path, values):
+    """Append one validated row to an existing CSV and record an undo backup."""
+    file_path = resolve_path(path)
+    if file_path.suffix.lower() != ".csv":
+        return {"error": "The target must be a .csv file."}
+    if not file_path.is_file():
+        return {"error": f"Not an existing CSV file: {file_path}"}
+    if is_system(file_path):
+        return {"error": f"Refusing to change a system file: {file_path}"}
+    if not isinstance(values, (list, tuple)):
+        return {"error": "CSV values must be a list of cells in header order."}
+
+    data = file_path.read_bytes()
+    text, encoding = decode_text(data)
+    if text is None or text.encode(encoding) != data:
+        return {"error": "Cannot update this CSV safely (binary or unknown encoding)."}
+    try:
+        rows = list(csv.reader(io.StringIO(text, newline="")))
+    except csv.Error as error:
+        return {"error": f"Invalid CSV: {error}"}
+    if not rows or not rows[0] or not any(cell.strip() for cell in rows[0]):
+        return {"error": "The CSV needs a header row before data can be appended."}
+
+    header = rows[0]
+    if any(row and len(row) != len(header) for row in rows[1:]):
+        return {"error": "The existing CSV contains rows that do not match its header."}
+    row = [str(value) for value in values]
+    if len(row) != len(header):
+        return {
+            "error": f"Expected {len(header)} values to match the header; got {len(row)}."
+        }
+    if row in rows[1:]:
+        return {"success": True, "path": str(file_path), "already_present": True,
+                "row_count": len(rows) - 1}
+
+    line_ending = "\r\n" if "\r\n" in text else "\n"
+    output = io.StringIO(newline="")
+    csv.writer(output, lineterminator=line_ending).writerow(row)
+    updated = text
+    if updated and not updated.endswith(("\r", "\n")):
+        updated += line_ending
+    updated += output.getvalue()
+
+    saved = backup(file_path)
+    file_path.write_bytes(updated.encode(encoding))
+    _record_file_undo(
+        f"Appended a row to {file_path}",
+        [{"op": "restore_copy", "path": str(file_path), "backup": saved,
+          "signature": _path_signature(file_path)}],
+    )
+    return {"success": True, "path": str(file_path), "already_present": False,
+            "row_count": len(rows)}
+
+
 def write_text_file(path, content, overwrite=True):
     file_path = resolve_path(path)
     if file_path.is_dir():

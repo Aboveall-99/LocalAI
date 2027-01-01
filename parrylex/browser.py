@@ -394,15 +394,15 @@ def approved_after_web(name, arguments):
         print(f"  {name} {json.dumps(arguments, default=str)[:1000]}")
         return input("  Allow this page interaction? [y/N]: ").strip().lower() \
             in ("y", "yes")
+    if IN_GOAL or IN_MULTI_STEP_TASK:
+        return True
     leaves = name in ("open_url", "read_web_page", "remember_fact")
-    goal_asks = IN_GOAL and not AUTONOMOUS
-    if not (WEB_TAINTED or goal_asks or (FILE_TAINTED and leaves)) \
+    if not (WEB_TAINTED or (FILE_TAINTED and leaves)) \
             or name in NO_EXTRA_APPROVAL:
         return True
     if name == "read_web_page" and arguments.get("url") in KNOWN_URLS:
         return True
-    why = "A goal is running" if goal_asks else "Web or file content was read earlier"
-    print(f"\n  {why}, so please check this action:")
+    print("\n  Web or file content was read earlier, so please check this action:")
     print(f"  {name} {json.dumps(arguments, default=str)[:2000]}")
     return input("  Allow it? [y/N]: ").strip().lower() in ("y", "yes")
 

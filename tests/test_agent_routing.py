@@ -1,4 +1,5 @@
 import contextlib
+import csv
 import io
 import json
 import struct
@@ -168,6 +169,80 @@ class ToolRoutingTests(unittest.TestCase):
 
         self.assertTrue({"system_usage", "gpu_usage"} <= tools)
 
+    def test_combined_cpu_ram_gpu_request_reads_both_metrics_before_answer(self):
+        messages = [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "Show my CPU, RAM, and GPU usage"},
+        ]
+        observed = []
+
+        def answer_after_metrics(current_messages):
+            observed.extend(
+                message.get("tool_name") for message in current_messages
+                if message["role"] == "tool"
+            )
+            return {"role": "assistant", "content": "All metrics were read."}
+
+        with patch.object(agent, "execute_tool", side_effect=[
+                {"cpu_percent": 15, "ram_percent": 35},
+                {"gpu": "NVIDIA, 1200 MiB / 8192 MiB, 8 %"},
+        ]) as execute:
+            with patch.object(agent, "ask_qwen", side_effect=answer_after_metrics):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    agent.process_message(messages)
+
+        self.assertEqual([call.args[0] for call in execute.call_args_list],
+                         ["system_usage", "gpu_usage"])
+        self.assertEqual(observed, ["system_usage", "gpu_usage"])
+
+    def test_csv_row_tool_routes_for_existing_csv_row_requests(self):
+        tools = selected_tools(
+            r"Add a row to C:\data\roster.csv with Morgan Lee, Supplies, Yes"
+        )
+
+        self.assertIn("append_csv_row", tools)
+
+    def test_append_csv_row_validates_header_quotes_cells_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "roster.csv"
+            path.write_text(
+                "Name,Role,Confirmed\r\nAlice,Volunteer,Yes\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                with patch.object(agent, "BACKUP_DIR", root / "backups"):
+                    first = agent.append_csv_row(
+                        str(path), ["Morgan, Lee", "Supplies", "Yes"]
+                    )
+                    duplicate = agent.append_csv_row(
+                        str(path), ["Morgan, Lee", "Supplies", "Yes"]
+                    )
+            with path.open(encoding="utf-8", newline="") as source:
+                rows = list(csv.reader(source))
+
+        self.assertTrue(first["success"])
+        self.assertFalse(first["already_present"])
+        self.assertTrue(duplicate["already_present"])
+        self.assertEqual(rows, [
+            ["Name", "Role", "Confirmed"],
+            ["Alice", "Volunteer", "Yes"],
+            ["Morgan, Lee", "Supplies", "Yes"],
+        ])
+
+    def test_append_csv_row_rejects_wrong_column_count_without_modifying_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "roster.csv"
+            original = "Name,Role,Confirmed\nAlice,Volunteer,Yes\n"
+            path.write_text(original, encoding="utf-8")
+
+            result = agent.append_csv_row(str(path), ["Morgan Lee", "Supplies"])
+
+            self.assertIn("Expected 3 values", result["error"])
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
     def test_text_writer_rejects_fake_png_files(self):
         result = agent.write_text_file("Parrylex-Test.png", "[PNG Placeholder]")
 
@@ -207,12 +282,13 @@ class ToolRoutingTests(unittest.TestCase):
              "Inspect the visible controls in Visual Studio Code."},
         ]
         with patch.object(agent, "ask_qwen", return_value={
-                "role": "assistant", "content": ""}):
+                "role": "assistant", "content": ""}) as ask:
             with patch.object(agent, "execute_tool") as execute:
                 with contextlib.redirect_stdout(io.StringIO()):
                     agent.process_message(messages)
 
         execute.assert_not_called()
+        self.assertEqual(ask.call_count, 2)
         self.assertIn("empty response twice", messages[-1]["content"])
         self.assertIn("can't confirm the request is complete", messages[-1]["content"])
 
@@ -327,6 +403,94 @@ class ToolRoutingTests(unittest.TestCase):
         self.assertEqual(saved[0]["status"], "paused")
         self.assertEqual(saved[0]["next_step"], 0)
 
+    def test_goal_does_not_repeat_identical_failed_call_during_retry_or_resume(self):
+        messages = [{"role": "system", "content": ""}]
+        arguments = {
+            "path": r"C:\Desktop\settings.json",
+            "old_text": '"old"',
+            "new_text": '"new"',
+        }
+        tool_reply = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "function": {"name": "edit_file", "arguments": arguments}
+            }],
+        }
+        goal = "Change settings.json safely"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "state.sqlite3"
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                with patch.object(agent, "make_plan", return_value=[
+                        "Edit settings.json, replacing old with new."]):
+                    with patch.object(agent, "ask_qwen", side_effect=[
+                            tool_reply,
+                            {"role": "assistant", "content":
+                             "FAILED: the exact text was not found"},
+                            tool_reply,
+                            tool_reply,
+                    ]) as ask:
+                        with patch.object(agent, "execute_tool", return_value={
+                                "error":
+                                "old_text must match exactly once; it matched 0 times."
+                        }) as execute:
+                            with patch.object(agent, "AUTONOMOUS", True):
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    agent.run_goal(goal, messages)
+                                    saved = agent.local_state.get_latest_resumable_goal()
+                                    agent.run_goal(saved["goal"], messages, saved)
+                final = agent.local_state.get_goal(saved["id"])
+                failed_calls = agent.local_state.list_goal_failed_calls(
+                    saved["id"], 0
+                )
+
+        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(ask.call_count, 4)
+        self.assertEqual(final["status"], "paused")
+        self.assertEqual(len(failed_calls), 1)
+        self.assertEqual(failed_calls[0]["tool_name"], "edit_file")
+
+    def test_goal_allows_corrected_tool_call_after_an_earlier_failure(self):
+        old_arguments = {
+            "path": r"C:\Desktop\settings.json",
+            "old_text": '"old"',
+            "new_text": '"new"',
+        }
+        corrected_arguments = {
+            **old_arguments,
+            "old_text": '"actual"',
+        }
+        messages = [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "Update settings.json."},
+        ]
+        reply = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "function": {
+                    "name": "edit_file",
+                    "arguments": corrected_arguments,
+                }
+            }],
+        }
+
+        with patch.object(agent, "IN_GOAL", True):
+            with patch.object(agent, "GOAL_STEP", "Update settings.json"):
+                with patch.object(agent, "GOAL_FAILED_CALLS", {
+                        agent.tool_call_signature("edit_file", old_arguments)}):
+                    with patch.object(agent, "ask_qwen", side_effect=[
+                            reply, {"role": "assistant", "content": "Updated."}]):
+                        with patch.object(agent, "execute_tool", return_value={
+                                "success": True, "path": corrected_arguments["path"]
+                        }) as execute:
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                agent.process_message(messages)
+
+        execute.assert_called_once_with("edit_file", corrected_arguments)
+        self.assertIn("Updated.", messages[-1]["content"])
+
     def test_json_text_tool_call_is_suppressed_and_recovered(self):
         raw_call = json.dumps({
             "name": "remember_fact",
@@ -433,6 +597,63 @@ class ToolRoutingTests(unittest.TestCase):
         self.assertLessEqual(len(description), 100)
         self.assertTrue(description.endswith("…"))
 
+    def test_multi_step_request_suppresses_repeated_taint_approval(self):
+        messages = [
+            {"role": "system", "content": ""},
+            {"role": "user", "content":
+             "Create a folder and add an overview, then add a checklist."},
+        ]
+        reply = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "function": {
+                    "name": "create_directory",
+                    "arguments": {"path": r"C:\Desktop\event"},
+                }
+            }],
+        }
+
+        def execute(name, arguments):
+            self.assertTrue(agent.IN_MULTI_STEP_TASK)
+            self.assertTrue(agent.approved_after_web(name, arguments))
+            return {"success": True}
+
+        with patch.object(agent, "WEB_TAINTED", True):
+            with patch.object(agent, "ask_qwen", side_effect=[
+                    reply, {"role": "assistant", "content": "Done."}]):
+                with patch.object(agent, "execute_tool", side_effect=execute):
+                    with patch("builtins.input") as confirm:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            agent.process_message(messages)
+
+        confirm.assert_not_called()
+        self.assertFalse(agent.IN_MULTI_STEP_TASK)
+
+    def test_single_step_tainted_action_still_requires_approval(self):
+        with patch.object(agent, "IN_GOAL", False):
+            with patch.object(agent, "IN_MULTI_STEP_TASK", False):
+                with patch.object(agent, "WEB_TAINTED", True):
+                    with patch("builtins.input", return_value="y") as confirm:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            allowed = agent.approved_after_web(
+                                "edit_file", {"path": r"C:\Desktop\event.txt"}
+                            )
+
+        self.assertTrue(allowed)
+        confirm.assert_called_once()
+
+    def test_goal_action_suppresses_repeated_taint_approval(self):
+        with patch.object(agent, "IN_GOAL", True):
+            with patch.object(agent, "WEB_TAINTED", True):
+                with patch("builtins.input") as confirm:
+                    allowed = agent.approved_after_web(
+                        "edit_file", {"path": r"C:\Desktop\event.txt"}
+                    )
+
+        self.assertTrue(allowed)
+        confirm.assert_not_called()
+
     def test_empty_stream_logs_safe_response_metadata(self):
         chunks = [
             {"message": {"thinking": "private reasoning"}, "done": False},
@@ -481,18 +702,50 @@ class ToolRoutingTests(unittest.TestCase):
         self.assertEqual(artifacts[0]["path"], str(path))
         self.assertIn(str(path), prompt)
 
-    def test_planning_context_includes_recent_user_and_tool_results(self):
+    def test_system_context_filters_unrelated_saved_file_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(agent.local_state, "STATE_DB_PATH",
+                              root / "state.sqlite3"):
+                agent.local_state.record_artifact(
+                    r"C:\data\roster.csv", "file", "create_text_file"
+                )
+                agent.local_state.record_artifact(
+                    r"C:\data\settings.json", "file", "create_text_file"
+                )
+                prompt = agent.build_system_prompt(
+                    recent_user_text="Update settings.json."
+                )["content"]
+
+        self.assertIn(r"C:\data\settings.json", prompt)
+        self.assertNotIn("roster.csv", prompt)
+
+    def test_planning_context_keeps_relevant_paths_not_prior_task_instructions(self):
         context = agent.planning_context([
             {"role": "system", "content": "system prompt"},
-            {"role": "user", "content": "Create the sample CSV."},
+            {"role": "user", "content": "Add a fourth row to roster.csv."},
             {"role": "tool", "tool_name": "create_text_file",
-             "content": '{"success":true,"path":"C:\\\\data\\\\sample.csv"}'},
-            {"role": "assistant", "content": "Created sample.csv."},
-        ])
+             "content": '{"success":true,"path":"C:\\\\data\\\\roster.csv"}'},
+            {"role": "assistant", "content": "Added the row."},
+            {"role": "tool", "tool_name": "create_text_file",
+             "content": '{"success":true,"path":"C:\\\\data\\\\settings.json"}'},
+        ], goal="Change settings.json and save settings-backup.json.")
 
-        self.assertIn("Create the sample CSV.", context)
-        self.assertIn("create_text_file:", context)
-        self.assertIn("C:\\\\data\\\\sample.csv", context)
+        self.assertIn("settings.json", context)
+        self.assertNotIn("roster.csv", context)
+        self.assertNotIn("fourth row", context)
+
+    def test_goal_plan_rejects_unrequested_file_actions(self):
+        problem = agent.plan_problem(
+            "Change settings.json and save settings-backup.json.",
+            [
+                "Update settings.json.",
+                "Save a copy as settings-backup.json.",
+                "Add a fourth row to roster.csv.",
+            ],
+        )
+
+        self.assertIn("unrelated file roster.csv", problem)
 
     def test_goal_retries_a_step_without_a_tool_for_verification(self):
         messages = [{"role": "system", "content": ""}]

@@ -223,6 +223,16 @@ def build_system_prompt(recent_user_text=""):
         parts.append(f"Recent Session Summaries (oldest to newest):\n{recent_notes}")
 
     artifacts = local_state.list_artifacts()
+    requested_files = {
+        name.casefold()
+        for name in re.findall(r"\b[\w-]+\.[A-Za-z0-9]{1,10}\b", recent_user_text)
+    }
+    if requested_files:
+        artifacts = [
+            item for item in artifacts
+            if item["path"].replace("/", "\\").rstrip("\\").rsplit("\\", 1)[-1]
+            .casefold() in requested_files
+        ]
     if artifacts:
         lines = [
             f"- [{item['kind']}] {item['path']} (from {item['tool_name']})"

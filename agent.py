@@ -8,6 +8,7 @@ import base64
 import builtins
 import contextlib
 import ctypes
+import csv
 import difflib
 import fnmatch
 import hashlib
@@ -69,6 +70,8 @@ TRUSTED_MODE = False
 
 # Act without asking where the change can be undone. /auto toggles it.
 AUTONOMOUS = True
+IN_MULTI_STEP_TASK = False
+GOAL_FAILED_CALLS = set()
 FILE_TAINTED = False         # a file was read; reset by /clear
 BACKUP_DIR = Path.home() / ".parrylex_backups"
 _UNDO_BATCH = None
@@ -217,9 +220,10 @@ TOOL_GROUPS = {
         "list_directory read_text_file file_metadata search_filesystem recursive_scan "
         "largest_files folder_sizes open_path"),
     "file_create": (
-        r"create|make|write|save|edit|change|replace|zip|archive|extract\w*|unzip",
+        r"create|make|write|save|edit|change|replace|add|append|row|zip|archive|"
+        r"extract\w*|unzip",
         "create_directory create_text_file create_placeholder_png write_text_file "
-        "edit_file create_zip extract_zip"),
+        "edit_file append_csv_row create_zip extract_zip"),
     "file_manage": (
         r"delete|remove|copy|move|rename|bulk|recycle|trash|bin|undo",
         "delete_directory delete_file copy_file move_file rename_file bulk_operation "
@@ -286,8 +290,8 @@ ALWAYS = {"plan_task"}
 GOAL_STEP = ""          # the goal step being carried out, if any
 GOAL_CORE = {
     "create_directory", "create_text_file", "write_text_file", "edit_file",
-    "read_text_file", "list_directory", "copy_file", "move_file", "run_code",
-    "run_command", "open_path", "open_app",
+    "append_csv_row", "read_text_file", "list_directory", "copy_file",
+    "move_file", "run_code", "run_command", "open_path", "open_app",
 }
 WEB_STEP = re.compile(r"\b(web|online|internet|news|latest|website|url)\b|https?://",
                       re.IGNORECASE)
@@ -334,6 +338,8 @@ def select_tools(messages):
         return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
     if requires_gpu_usage(recent):
         wanted = {"gpu_usage"}
+        if requires_system_usage(recent):
+            wanted.add("system_usage")
         return [t for t in TOOLS if t["function"]["name"] in wanted | ALWAYS]
 
     # Writing and running a script gets one tool, so it is not squeezed into a command.
@@ -487,9 +493,11 @@ def requires_gpu_usage(text):
         r"gpu memory|memory used)\b",
         text, re.IGNORECASE,
     )
-    has_other_metrics = re.search(r"\b(?:cpu|ram|disk)\b",
-                                  text, re.IGNORECASE)
-    return bool(has_gpu and has_metrics and not has_other_metrics)
+    return bool(has_gpu and has_metrics)
+
+
+def requires_system_usage(text):
+    return bool(re.search(r"\b(?:cpu|ram|disk)\b", str(text), re.IGNORECASE))
 
 # ============================================================
 # TOOL DEFINITIONS (kept short: they are sent on every request)
@@ -498,6 +506,7 @@ def requires_gpu_usage(text):
 FUNCTIONS = {f.__name__: f for f in (
     get_system_info, list_directory, create_directory, delete_directory,
     read_text_file, create_text_file, create_placeholder_png, write_text_file,
+    append_csv_row,
     edit_file, delete_file,
     spell_check, copy_file, move_file, rename_file, file_metadata,
     search_filesystem, recursive_scan, bulk_operation, create_zip, extract_zip,
@@ -537,6 +546,10 @@ TOOLS = [
          path=S, start_line=I, max_lines=I),
     tool("edit_file", "Replace one exact snippet in a file.", "path old_text new_text",
          path=S, old_text=S, new_text=S),
+    tool("append_csv_row",
+         "Append one row to an existing CSV after validating it matches the header. "
+         "Provide values in header order; an exact duplicate row is not added.",
+         "path values", path=S, values=A),
     tool("create_text_file", "Create a new text file. Both exact destination path and content are required.",
          "path content",
          path=S, content=S),
@@ -666,6 +679,7 @@ TOOL_ACTION_LABELS = {
     "open_path": "Open",
     "read_text_file": "Read",
     "edit_file": "Edit",
+    "append_csv_row": "Add CSV row to",
     "create_text_file": "Create",
     "write_text_file": "Update",
     "create_directory": "Create folder",
@@ -716,6 +730,11 @@ def tool_action_description(name, arguments):
             "",
         )
     return f"{label} {target}".strip()
+
+
+def tool_call_signature(name, arguments):
+    normalized = json.dumps([name, arguments], sort_keys=True, default=str)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def print_tool_status(name, arguments, result):
@@ -769,6 +788,7 @@ def execute_tool(name, arguments):
             "create_text_file": (("path", "file"),),
             "write_text_file": (("path", "file"),),
             "edit_file": (("path", "file"),),
+            "append_csv_row": (("path", "file"),),
             "create_placeholder_png": (("path", "file"),),
             "copy_file": (("destination", "file"),),
             "move_file": (("destination", "file"),),
@@ -1028,7 +1048,36 @@ def recover_empty_request(messages):
     return True
 
 
+MULTI_STEP_ACTIONS = re.compile(
+    r"\b(?:create|make|add|write|save|edit|update|copy|move|rename|delete|"
+    r"remove|open|read|search|find|check|verify|extract|zip|list|inspect)\b",
+    re.IGNORECASE,
+)
+
+
+def is_multi_step_request(text):
+    actions = MULTI_STEP_ACTIONS.findall(str(text))
+    joined = re.search(r"\b(?:and|then)\b|[,;]", str(text), re.IGNORECASE)
+    return len(actions) >= 2 and bool(joined)
+
+
 def process_message(messages):
+    global IN_MULTI_STEP_TASK
+    previous_task = IN_MULTI_STEP_TASK
+    if not IN_GOAL:
+        user_text = next(
+            (str(message.get("content", "")) for message in reversed(messages)
+             if message.get("role") == "user"),
+            "",
+        )
+        IN_MULTI_STEP_TASK = is_multi_step_request(user_text)
+    try:
+        process_message_inner(messages)
+    finally:
+        IN_MULTI_STEP_TASK = previous_task
+
+
+def process_message_inner(messages):
     user_text = next(
         (str(message.get("content", "")) for message in reversed(messages)
          if message.get("role") == "user"),
@@ -1056,24 +1105,30 @@ def process_message(messages):
             messages.append({"role": "assistant", "content": response})
             return
     elif requires_gpu_usage(user_text):
-        call = {"function": {
-            "name": "gpu_usage", "arguments": {"count": 5}
-        }}
-        result = execute_tool("gpu_usage", call["function"]["arguments"])
-        print_tool_status("gpu_usage", call["function"]["arguments"], result)
-        messages.extend([
-            {"role": "assistant", "content": "", "tool_calls": [call]},
-            {"role": "tool", "tool_name": "gpu_usage", "content": shorten(result)},
-        ])
-        error = tool_result_error(result)
-        if error:
-            response = f"I couldn't read GPU usage: {error}"
+        metric_tools = []
+        if requires_system_usage(user_text):
+            metric_tools.append(("system_usage", {}))
+        metric_tools.append(("gpu_usage", {"count": 5}))
+        failures = []
+        for name, arguments in metric_tools:
+            call = {"function": {"name": name, "arguments": arguments}}
+            result = execute_tool(name, arguments)
+            print_tool_status(name, arguments, result)
+            messages.extend([
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_name": name, "content": shorten(result)},
+            ])
+            error = tool_result_error(result)
+            if error:
+                failures.append(f"{name}: {error}")
+        if failures:
+            response = "I couldn't read all requested system metrics: " + "; ".join(failures)
             print("\nParrylex: " + response)
             messages.append({"role": "assistant", "content": response})
             return
 
     retried = nudged = False
-    failed_calls = set()
+    failed_calls = GOAL_FAILED_CALLS if IN_GOAL else set()
     for _ in range(MAX_TOOL_ROUNDS):
         if PLAN_REQUESTED:
             return
@@ -1129,7 +1184,7 @@ def process_message(messages):
                     arguments = json.loads(arguments)
             except json.JSONDecodeError:
                 invalid_json = True
-            signature = (name, json.dumps(arguments, sort_keys=True, default=str))
+            signature = tool_call_signature(name, arguments)
             if signature in failed_calls:
                 result = {
                     "error": "This exact tool call already failed. "
