@@ -282,6 +282,12 @@ def run_quietly(action):
             input = previous
         else:
             del globals()["input"]
+        metadata = [
+            line for line in hidden.getvalue().splitlines()
+            if "[Empty response metadata:" in line
+        ]
+        if metadata:
+            real.write("\n".join(metadata) + "\n")
 
 
 def script_output(new_messages):

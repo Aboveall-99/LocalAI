@@ -127,6 +127,40 @@ class ToolRoutingTests(unittest.TestCase):
             "query": "What game won Game of the Year 2026?"
         })
 
+    def test_goal_news_step_searches_before_model_response(self):
+        step = "Create first.pdf on the Desktop with random news using write_pdf_document."
+        messages = [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": f"Do only this step now: {step}"},
+        ]
+
+        def answer_after_search(current_messages):
+            self.assertEqual(current_messages[-1]["role"], "tool")
+            self.assertEqual(current_messages[-1]["tool_name"], "web_search")
+            return {"role": "assistant", "content": "A sourced summary is ready."}
+
+        with patch.object(agent, "GOAL_STEP", step):
+            with patch.object(agent, "execute_tool", return_value={
+                    "results": [{"title": "News source"}]}) as execute:
+                with patch.object(agent, "ask_qwen",
+                                  side_effect=answer_after_search):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        agent.process_message_inner(messages)
+
+        execute.assert_called_once_with("web_search", {"query": step})
+        self.assertEqual(messages[-1]["content"], "A sourced summary is ready.")
+
+    def test_goal_quiet_runner_shows_empty_response_diagnostics(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            agent.run_quietly(lambda: print(
+                "  [Empty response metadata: done_reason=stop, "
+                "prompt_tokens=120, response_tokens=0]"
+            ))
+
+        self.assertIn("done_reason=stop", output.getvalue())
+        self.assertIn("response_tokens=0", output.getvalue())
+
     def test_failed_factual_search_does_not_allow_memory_answer(self):
         messages = [
             {"role": "system", "content": ""},
