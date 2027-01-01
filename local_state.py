@@ -172,6 +172,14 @@ def get_goal(goal_id, db_path=None):
     return _goal_dict(row) if row else None
 
 
+def update_goal_steps(goal_id, steps, db_path=None):
+    with connect(db_path) as connection:
+        connection.execute(
+            "UPDATE goals SET steps_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(list(steps)), _timestamp(), goal_id),
+        )
+
+
 def get_latest_resumable_goal(db_path=None):
     with connect(db_path) as connection:
         row = connection.execute(

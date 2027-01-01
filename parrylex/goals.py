@@ -31,6 +31,222 @@ def file_mentions(text):
     }
 
 
+def docx_pdf_pairs(goal):
+    names = file_mentions(goal)
+    if (not re.search(r"\b(?:create|make|write)\b", str(goal), re.IGNORECASE)
+            or not re.search(r"\bconvert\b", str(goal), re.IGNORECASE)):
+        return []
+    sources = sorted(name for name in names if name.endswith(".docx"))
+    destinations = sorted(name for name in names if name.endswith(".pdf"))
+    pairs = [
+        (source, destination)
+        for source in sources
+        for destination in destinations
+        if Path(source).stem == Path(destination).stem
+    ]
+    if not pairs and len(sources) == len(destinations) == 1:
+        pairs = [(sources[0], destinations[0])]
+    return pairs
+
+
+def document_conversion_problem(goal, steps):
+    """Require the right tools and order for a newly created DOCX-to-PDF flow."""
+    for source, destination in docx_pdf_pairs(goal):
+        source_steps = [
+            index for index, step in enumerate(steps)
+            if source in step.casefold() and "write_word_document" in step
+        ]
+        conversion_steps = [
+            (index, step) for index, step in enumerate(steps)
+            if (source in step.casefold() and destination in step.casefold()
+                and re.search(r"\bconvert\b", step, re.IGNORECASE))
+        ]
+        if any("write_pdf_document" in step for _, step in conversion_steps):
+            return (
+                f"write_pdf_document creates a PDF from page text; it cannot "
+                f"convert {source}. Create the DOCX with write_word_document, "
+                f"then convert it to {destination} with convert_document."
+            )
+        if not source_steps:
+            return (
+                f"The goal asks to create {source}. Add a write_word_document "
+                "step before the PDF conversion."
+            )
+        correct_conversions = [
+            index for index, step in conversion_steps
+            if "convert_document" in step
+        ]
+        if not correct_conversions:
+            return (
+                f"Convert the existing {source} to {destination} with "
+                "convert_document."
+            )
+        if min(source_steps) > min(correct_conversions):
+            return (
+                f"Create {source} with write_word_document before converting it "
+                "with convert_document."
+            )
+    return ""
+
+
+def requests_file_existence_confirmation(text):
+    return bool(
+        re.search(r"\b(?:confirm|verify|check|ensure)\b", str(text), re.IGNORECASE)
+        and re.search(r"\b(?:exist|exists|present)\b", str(text), re.IGNORECASE)
+        and file_mentions(text)
+    )
+
+
+def file_verification_problem(goal, steps):
+    if not requests_file_existence_confirmation(goal):
+        return ""
+    if any("indexed_file_status" in step for step in steps):
+        return (
+            "indexed_file_status reports the local index, not whether named files "
+            "exist. Use file_metadata for the requested file paths."
+        )
+    return ""
+
+
+def repair_document_conversion_steps(goal, steps, first_step=0):
+    """Repair an older saved plan that used the PDF writer as a converter."""
+    repaired = list(steps)
+    desktop = bool(re.search(r"\bdesktop\b", str(goal), re.IGNORECASE))
+    for source, destination in docx_pdf_pairs(goal):
+        conversion_indexes = [
+            index for index, step in enumerate(repaired)
+            if (source in step.casefold() and destination in step.casefold()
+                and re.search(r"\bconvert\b", step, re.IGNORECASE))
+        ]
+        if not conversion_indexes:
+            conversion_indexes = [min(first_step, len(repaired))]
+            repaired.insert(
+                conversion_indexes[0],
+                f"Convert {source} to {destination}"
+                + (" on the Desktop" if desktop else "")
+                + " using convert_document.",
+            )
+        for index in conversion_indexes:
+            repaired[index] = re.sub(
+                r"\bwrite_pdf_document\b", "convert_document",
+                repaired[index], flags=re.IGNORECASE,
+            )
+            if "convert_document" not in repaired[index]:
+                repaired[index] += " using convert_document."
+
+        source_indexes = [
+            index for index, step in enumerate(repaired)
+            if source in step.casefold() and "write_word_document" in step
+        ]
+        conversion_index = conversion_indexes[0]
+        if not source_indexes:
+            creation_step = (
+                f"Create {source}"
+                + (" on the Desktop" if desktop else "")
+                + " with the content requested in the goal using "
+                "write_word_document."
+            )
+            repaired.insert(conversion_index, creation_step)
+        elif min(source_indexes) > conversion_index:
+            creation_index = min(source_indexes)
+            creation_step = repaired.pop(creation_index)
+            repaired.insert(conversion_index, creation_step)
+    return repaired
+
+
+def repair_file_verification_steps(goal, steps, first_step=0):
+    repaired = list(steps)
+    if not requests_file_existence_confirmation(goal):
+        return repaired
+    names = ", ".join(sorted(file_mentions(goal)))
+    desktop = bool(re.search(r"\bdesktop\b", str(goal), re.IGNORECASE))
+    for index in range(first_step, len(repaired)):
+        if "indexed_file_status" in repaired[index]:
+            repaired[index] = (
+                "Confirm these requested files exist"
+                + (" on the Desktop" if desktop else "")
+                + f" using file_metadata for each path: {names}."
+            )
+    return repaired
+
+
+def verify_goal_file_existence(goal, step, messages):
+    """Verify explicit file-existence steps without another model response."""
+    if (not requests_file_existence_confirmation(goal)
+            or not requests_file_existence_confirmation(step)):
+        return False
+    runtime = sys.modules.get("agent") or sys.modules.get("__main__")
+    execute = getattr(runtime, "execute_tool", None) if runtime else None
+    paths_module = getattr(runtime, "_paths", None) if runtime else None
+    resolve_saved = getattr(runtime, "resolve_saved_source_path", None)
+    if not execute or not paths_module or not resolve_saved:
+        return False
+
+    names = sorted(file_mentions(goal))
+    desktop_requested = bool(re.search(
+        r"\b(?:on|to|in|inside)\s+(?:(?:my|the)\s+)?desktop\b",
+        str(goal) + " " + str(step), re.IGNORECASE,
+    ))
+    calls, results = [], []
+    for filename in names:
+        source = resolve_saved(filename, prefer_saved=True)
+        if isinstance(source, dict):
+            path = filename
+            result = source
+        else:
+            try:
+                if desktop_requested and source == filename:
+                    path = paths_module.resolve_path("Desktop\\" + filename)
+                else:
+                    path = paths_module.resolve_path(source)
+                arguments = {"path": str(path)}
+                result = execute("file_metadata", arguments)
+                if not isinstance(result, dict):
+                    result = {"error": "file_metadata returned no result."}
+                if (not result.get("error")
+                        and result.get("type") != "file"):
+                    result = {
+                        "error": f"Expected a file, but found a folder: {path}"
+                    }
+            except (OSError, TypeError, ValueError) as error:
+                path = filename
+                arguments = {"path": str(path)}
+                result = {"error": f"Could not resolve file path: {error}"}
+        if isinstance(source, dict):
+            arguments = {"path": str(path)}
+        calls.append({
+            "function": {"name": "file_metadata", "arguments": arguments}
+        })
+        results.append(result)
+
+    messages.append({
+        "role": "assistant", "content": "", "tool_calls": calls,
+    })
+    for result in results:
+        messages.append({
+            "role": "tool", "tool_name": "file_metadata",
+            "content": json.dumps(result),
+        })
+    errors = [
+        result.get("error") for result in results
+        if isinstance(result, dict) and result.get("error")
+    ]
+    if errors:
+        messages.append({
+            "role": "assistant",
+            "content": "FAILED: Could not verify all requested files: "
+            + "; ".join(errors),
+        })
+    else:
+        paths = [result["path"] for result in results]
+        messages.append({
+            "role": "assistant",
+            "content": "Verified that all requested files exist: "
+            + ", ".join(paths),
+        })
+    return True
+
+
 def plan_problem(goal, steps, context=""):
     """Catch the two mistakes a small model makes most: lost patterns, extras."""
     plan = " ".join(steps).lower()
@@ -46,6 +262,12 @@ def plan_problem(goal, steps, context=""):
     if unexpected_files:
         name = sorted(unexpected_files)[0]
         return f"The plan introduced unrelated file {name}. Use only files in the goal or context."
+    conversion_problem = document_conversion_problem(goal, steps)
+    if conversion_problem:
+        return conversion_problem
+    verification_problem = file_verification_problem(goal, steps)
+    if verification_problem:
+        return verification_problem
     return ""
 
 
@@ -108,8 +330,11 @@ def make_plan(goal, context=""):
          "initial content, create it with that content in one step; do not add a "
          "separate write step. Every step must call a needed tool. Calculated data "
          "is one step using run_code, which writes the files itself. For new PDFs "
-         "from text, use write_pdf_document with one string per requested page; "
-         "convert_document only converts an existing source file. Omit generic "
+         "from text, use write_pdf_document with one string per requested page. "
+         "For a requested DOCX-to-PDF workflow, first create the DOCX with "
+         "write_word_document, then convert that existing DOCX with "
+         "convert_document. Never use write_pdf_document to convert an existing "
+         "file. Omit generic "
          "ensure/confirm/final steps; include verification only when a read-only tool "
          "can perform it. For an existing CSV row addition, use append_csv_row with "
          "values in header order. Keep patterns such as *.txt exactly, as one move step each."},
@@ -177,6 +402,7 @@ def planning_context(messages, goal=""):
 
 
 STEP_RETRIES = 2
+MAX_AUTOMATIC_RESUMES = 2
 FILLER_STEP = re.compile(r"\s*(verify|check|ensure|confirm)\b", re.IGNORECASE)
 
 
@@ -594,7 +820,7 @@ def goal_outcome_problem(messages, step="", goal=""):
     return ""
 
 
-def run_goal(goal, messages, saved_goal=None):
+def run_goal(goal, messages, saved_goal=None, automatic_resume_count=0):
     global IN_GOAL, GOAL_STEP, GOAL_FAILED_CALLS
     runtime = sys.modules.get("agent") or sys.modules.get("__main__")
     process_message_fn = (
@@ -606,6 +832,29 @@ def run_goal(goal, messages, saved_goal=None):
         steps = saved_goal["steps"]
         first_step = saved_goal["next_step"]
         goal_id = saved_goal["id"]
+        repaired_steps = repair_document_conversion_steps(
+            goal, steps, first_step
+        )
+        conversion_plan_repaired = repaired_steps != steps
+        verification_repaired_steps = repair_file_verification_steps(
+            goal, repaired_steps, first_step
+        )
+        verification_plan_repaired = verification_repaired_steps != repaired_steps
+        repaired_steps = verification_repaired_steps
+        if repaired_steps != steps:
+            local_state.update_goal_steps(goal_id, repaired_steps)
+            saved_goal = local_state.get_goal(goal_id)
+            steps = saved_goal["steps"]
+            if conversion_plan_repaired:
+                print(
+                    "  Corrected the saved DOCX-to-PDF plan to create the "
+                    "document first and use convert_document."
+                )
+            if verification_plan_repaired:
+                print(
+                    "  Corrected the saved file-verification step to inspect "
+                    "each requested path."
+                )
     else:
         print("\n  Planning...")
         try:
@@ -657,13 +906,16 @@ def run_goal(goal, messages, saved_goal=None):
     done = [f"step {index + 1}: previously completed"
             for index in range(first_step)]
     started, completed = time.monotonic(), False
+    automatic_resume_goal = None
     try:
         for index in range(first_step, len(steps)):
             number, step = index + 1, steps[index]
             if time.monotonic() - started > GOAL_TIME_LIMIT:
-                print("\n  Time limit reached. The goal can be resumed.")
-                local_state.set_goal_status(goal_id, "paused", "Goal time limit reached.")
-                break
+                print(
+                    f"\n  Time limit reached. Automatically resuming at "
+                    f"step {number}."
+                )
+                started = time.monotonic()
             local_state.begin_goal_step(goal_id, index)
             GOAL_FAILED_CALLS.clear()
             GOAL_FAILED_CALLS.update(
@@ -697,7 +949,8 @@ def run_goal(goal, messages, saved_goal=None):
                              "If it cannot be done, start your reply with FAILED."})
             trim_history(messages)
             start = len(messages)
-            run_quietly(lambda: process_message_fn(messages))
+            if not verify_goal_file_existence(goal, step, messages):
+                run_quietly(lambda: process_message_fn(messages))
 
             new = messages[start:]
             persist_goal_failures(goal_id, index, new)
@@ -777,10 +1030,41 @@ def run_goal(goal, messages, saved_goal=None):
                     errors[-1][:300] if errors else
                     outcome_problem or answer[:300] or "No action was taken."
                 )
-                print(f"  ✗ {description} — {' '.join(why.split())[:180]}")
-                print(f"    {reason} Resume with /goal resume.")
+                missing_tool = outcome_problem.startswith(
+                    "The step did not call its required file tool:"
+                ) or outcome_problem.startswith(
+                    "The step requested a file change but called no file-changing tool."
+                )
+                recoverable = (
+                    not declined
+                    and not broken
+                    and not answer.upper().startswith("FAILED")
+                    and (
+                        not tool_results
+                        or (not answer and not outcome_problem)
+                        or (answer == EMPTY_RESPONSE_FAILURE
+                            and not outcome_problem)
+                        or missing_tool
+                    )
+                )
+                if (recoverable
+                        and automatic_resume_count < MAX_AUTOMATIC_RESUMES):
+                    automatic_resume_count += 1
+                    automatic_resume_goal = local_state.get_goal(goal_id)
+                    print(
+                        f"  ⚠ {description} — {' '.join(why.split())[:180]}"
+                    )
+                    print(
+                        "    This looks recoverable; automatically resuming "
+                        f"from the checkpoint ({automatic_resume_count}/"
+                        f"{MAX_AUTOMATIC_RESUMES})."
+                    )
+                else:
+                    print(f"  ✗ {description} — {' '.join(why.split())[:180]}")
+                    print(f"    {reason} Resume with /goal resume.")
                 break
             local_state.complete_goal_step(goal_id, index)
+            automatic_resume_count = 0
             done.append(f"step {number}: {answer[:300]}")
             print(f"  ✓ {description}")
             for text in script_output(messages[start:]):
@@ -809,6 +1093,11 @@ def run_goal(goal, messages, saved_goal=None):
         GOAL_FAILED_CALLS.clear()
         if original_system is not None:
             messages[0] = original_system
+    if automatic_resume_goal:
+        run_goal(
+            goal, messages, saved_goal=automatic_resume_goal,
+            automatic_resume_count=automatic_resume_count,
+        )
 
 
 def resume_latest_goal(messages):

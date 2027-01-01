@@ -1129,6 +1129,7 @@ class ToolRoutingTests(unittest.TestCase):
             step = (f'Create {path} containing the unique phrase '
                     '"goal recovery 7419" using create_text_file')
             messages = [{"role": "system", "content": ""}]
+            output = io.StringIO()
             with patch.object(agent.local_state, "STATE_DB_PATH",
                               root / "state.sqlite3"):
                 with patch.object(agent, "make_plan", return_value=[step]):
@@ -1136,13 +1137,14 @@ class ToolRoutingTests(unittest.TestCase):
                             "role": "assistant", "content": ""}) as ask:
                         with patch.object(agent, "AUTONOMOUS", True):
                             with patch.object(agent, "WEB_TAINTED", False):
-                                with contextlib.redirect_stdout(io.StringIO()):
+                                with contextlib.redirect_stdout(output):
                                     agent.run_goal("Create the marker", messages)
                 saved = agent.local_state.list_goals()
 
             self.assertFalse(path.exists())
             self.assertEqual(saved[0]["status"], "paused")
-            self.assertEqual(ask.call_count, 2)
+            self.assertEqual(ask.call_count, 6)
+            self.assertIn("automatically resuming", output.getvalue().lower())
 
     def test_goal_does_not_complete_after_tool_then_repeated_empty_replies(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1803,6 +1805,156 @@ class ToolRoutingTests(unittest.TestCase):
 
         self.assertIn("unrelated file roster.csv", problem)
 
+    def test_goal_plan_requires_docx_creation_before_conversion(self):
+        goal = (
+            "Create comparison.docx on my Desktop, then convert it to "
+            "comparison.pdf."
+        )
+        invalid = [
+            "Use write_pdf_document to convert comparison.docx to "
+            "comparison.pdf on the Desktop."
+        ]
+        valid = [
+            "Create comparison.docx on the Desktop with the requested content "
+            "using write_word_document.",
+            "Convert comparison.docx to comparison.pdf on the Desktop using "
+            "convert_document.",
+        ]
+
+        self.assertIn("cannot convert comparison.docx",
+                      agent.plan_problem(goal, invalid))
+        self.assertEqual(agent.plan_problem(goal, valid), "")
+
+    def test_resume_repairs_saved_docx_to_pdf_plan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop = root / "Desktop"
+            desktop.mkdir()
+            database = root / "state.sqlite3"
+            goal = (
+                "Create comparison.docx on my Desktop with a short comparison "
+                "of two fictional products, then convert it to comparison.pdf."
+            )
+            bad_steps = [
+                "Use write_pdf_document to convert comparison.docx to "
+                "comparison.pdf on the Desktop."
+            ]
+            calls = []
+
+            def convert_to_pdf(_source, destination):
+                writer = PdfWriter()
+                writer.add_blank_page(width=200, height=200)
+                writer.write(destination)
+
+            def execute_step(current_messages):
+                step = agent.GOAL_STEP
+                if "write_word_document" in step:
+                    name = "write_word_document"
+                    arguments = {
+                        "path": "comparison.docx",
+                        "content": "Fictional Alpha versus fictional Beta.",
+                    }
+                else:
+                    name = "convert_document"
+                    arguments = {
+                        "source": "comparison.docx",
+                        "destination": "comparison.pdf",
+                    }
+                calls.append(name)
+                result = agent.execute_tool(name, arguments)
+                current_messages.extend([
+                    {"role": "assistant", "content": "", "tool_calls": [{
+                        "function": {"name": name, "arguments": arguments}
+                    }]},
+                    {"role": "tool", "tool_name": name,
+                     "content": json.dumps(result)},
+                    {"role": "assistant", "content": "The step is complete."},
+                ])
+
+            output = io.StringIO()
+            messages = [{"role": "system", "content": ""}]
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                goal_id = agent.local_state.create_goal(goal, bad_steps)
+                agent.local_state.set_goal_status(goal_id, "paused")
+                saved = agent.local_state.get_goal(goal_id)
+                with patch.object(agent._paths, "get_desktop_path",
+                                  return_value=desktop):
+                    with patch.object(agent._files,
+                                      "_convert_word_document_to_pdf",
+                                      side_effect=convert_to_pdf):
+                        with patch.object(agent, "process_message",
+                                          side_effect=execute_step):
+                            with patch.object(agent, "AUTONOMOUS", True):
+                                with contextlib.redirect_stdout(output):
+                                    agent.run_goal(goal, messages, saved)
+                final = agent.local_state.get_goal(goal_id)
+                self.assertTrue((desktop / "comparison.docx").is_file())
+                self.assertTrue((desktop / "comparison.pdf").is_file())
+
+        self.assertEqual(calls, ["write_word_document", "convert_document"])
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["next_step"], 2)
+        self.assertEqual(len(final["steps"]), 2)
+        self.assertIn("Corrected the saved DOCX-to-PDF plan",
+                      output.getvalue())
+
+    def test_goal_verifies_requested_files_without_indexing_or_model_calls(self):
+        goal = (
+            "Create source-one.pdf and source-two.pdf on my Desktop, merge "
+            "them into merged-result.pdf, and confirm each file exists."
+        )
+        bad_step = (
+            "Verify source-one.pdf exists on the Desktop using "
+            "indexed_file_status."
+        )
+        self.assertIn(
+            "not whether named files exist",
+            agent.plan_problem(goal, [bad_step]),
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop = root / "Desktop"
+            desktop.mkdir()
+            database = root / "state.sqlite3"
+            files = [
+                desktop / "source-one.pdf",
+                desktop / "source-two.pdf",
+                desktop / "merged-result.pdf",
+            ]
+            for path in files:
+                path.write_bytes(b"test file")
+            messages = [{"role": "system", "content": ""}]
+            output = io.StringIO()
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                for path in files:
+                    agent.local_state.record_artifact(
+                        str(path), "file", "write_pdf_document"
+                    )
+                goal_id = agent.local_state.create_goal(goal, [bad_step])
+                agent.local_state.set_goal_status(goal_id, "paused")
+                saved = agent.local_state.get_goal(goal_id)
+                with patch.object(agent._paths, "get_desktop_path",
+                                  return_value=desktop):
+                    with patch.object(agent, "process_message",
+                                      side_effect=AssertionError(
+                                          "File verification should not need the model."
+                                      )):
+                        with patch.object(agent, "AUTONOMOUS", True):
+                            with contextlib.redirect_stdout(output):
+                                agent.run_goal(goal, messages, saved)
+                final = agent.local_state.get_goal(goal_id)
+                self.assertTrue(all(path.is_file() for path in files))
+
+        self.assertEqual(final["status"], "completed")
+        self.assertIn("file_metadata", final["steps"][0])
+        self.assertIn("Corrected the saved file-verification step",
+                      output.getvalue())
+        self.assertIn("Verified that all requested files exist",
+                      messages[-1]["content"])
+        for path in files:
+            self.assertIn(str(path.resolve()), messages[-1]["content"])
+
     def test_goal_retries_a_step_without_a_tool_for_verification(self):
         messages = [{"role": "system", "content": ""}]
         calls = 0
@@ -1839,8 +1991,89 @@ class ToolRoutingTests(unittest.TestCase):
                             with contextlib.redirect_stdout(output):
                                 agent.run_goal("Verify the file contents", messages)
 
-        self.assertEqual(calls, 2)
+        self.assertEqual(calls, 2, output.getvalue())
         self.assertIn("All steps ran", output.getvalue())
+
+    def test_goal_automatically_continues_after_time_limit_at_checkpoint(self):
+        from parrylex import goals as goal_runner
+
+        messages = [{"role": "system", "content": ""}]
+        calls = 0
+        steps = ["Check the first status", "Check the second status"]
+
+        def fake_process(current_messages):
+            nonlocal calls
+            calls += 1
+            current_messages.extend([
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "function": {
+                        "name": "list_directory", "arguments": {"path": "."},
+                    }
+                }]},
+                {"role": "tool", "tool_name": "list_directory",
+                 "content": '{"entries":[]}'},
+                {"role": "assistant", "content": "The status was checked."},
+            ])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "state.sqlite3"
+            output = io.StringIO()
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                with patch.object(agent, "make_plan", return_value=steps):
+                    with patch.object(agent, "process_message",
+                                      side_effect=fake_process):
+                        with patch.object(agent, "AUTONOMOUS", True):
+                            with patch.object(goal_runner, "GOAL_TIME_LIMIT", 1):
+                                with patch.object(
+                                        goal_runner.time, "monotonic",
+                                        side_effect=[0.0, 0.5, 2.0, 2.1, 2.2]):
+                                    with contextlib.redirect_stdout(output):
+                                        agent.run_goal("Check two statuses", messages)
+                saved = agent.local_state.list_goals()
+
+        self.assertEqual(calls, 2, output.getvalue())
+        self.assertEqual(saved[0]["status"], "completed")
+        self.assertIn("Automatically resuming at step 2", output.getvalue())
+
+    def test_goal_automatically_resumes_after_toolless_model_replies(self):
+        messages = [{"role": "system", "content": ""}]
+        calls = 0
+        step = "Check the current status"
+
+        def fake_process(current_messages):
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                current_messages.append({
+                    "role": "assistant", "content": "I will check that.",
+                })
+                return
+            current_messages.extend([
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "function": {
+                        "name": "list_directory", "arguments": {"path": "."},
+                    }
+                }]},
+                {"role": "tool", "tool_name": "list_directory",
+                 "content": '{"entries":[]}'},
+                {"role": "assistant", "content": "The status was checked."},
+            ])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "state.sqlite3"
+            output = io.StringIO()
+            with patch.object(agent.local_state, "STATE_DB_PATH", database):
+                with patch.object(agent, "make_plan", return_value=[step]):
+                    with patch.object(agent, "process_message",
+                                      side_effect=fake_process):
+                        with patch.object(agent, "AUTONOMOUS", True):
+                            with contextlib.redirect_stdout(output):
+                                agent.run_goal("Check the current status", messages)
+                saved = agent.local_state.list_goals()
+
+        self.assertEqual(calls, 3)
+        self.assertEqual(saved[0]["status"], "completed")
+        self.assertIn("automatically resuming", output.getvalue().lower())
 
     def test_paused_goal_resumes_at_incomplete_step(self):
         messages = [{"role": "system", "content": ""}]
