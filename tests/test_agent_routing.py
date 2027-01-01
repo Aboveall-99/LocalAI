@@ -197,7 +197,79 @@ class ToolRoutingTests(unittest.TestCase):
 
         self.assertEqual(result["source"], "Wikipedia only")
         self.assertEqual(result["results"], [wikipedia_result])
+        self.assertIn("Only Wikipedia returned results", result["warning"])
         excerpts.assert_called_once()
+
+    def test_web_search_prefers_topic_sources_then_broadens_sparse_results(self):
+        query = "What's the current price of an RTX 5090?"
+        targeted = [
+            {
+                "title": "RTX 5090 price and availability",
+                "url": "https://nvidia.com/en-us/geforce/graphics-cards/5090/",
+                "snippet": "RTX 5090 pricing and availability",
+            },
+            {
+                "title": "RTX 5090 current price",
+                "url": "https://www.bestbuy.com/site/rtx-5090",
+                "snippet": "Current RTX 5090 price",
+            },
+        ]
+        broad = [
+            {
+                "title": "RTX 5090 current price",
+                "url": "https://nvidia.com/en-us/geforce/graphics-cards/5090/"
+                       "?utm_source=search",
+                "snippet": "RTX 5090 pricing and availability",
+            },
+            {
+                "title": "RTX 5090 price at Newegg",
+                "url": "https://newegg.com/p/rtx-5090",
+                "snippet": "Current RTX 5090 price",
+            },
+            {
+                "title": "RTX 5090 price discussion",
+                "url": "https://forum.example/rtx-5090",
+                "snippet": "Current RTX 5090 price",
+            },
+        ]
+        with patch.object(agent, "WEB_TAINTED", False):
+            with patch.object(agent, "search_ddgs", side_effect=[
+                    (targeted, "DDGS multi-engine"),
+                    (broad, "DDGS multi-engine"),
+            ]) as search:
+                with patch.object(agent, "add_excerpts"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        result = agent.web_search(query)
+
+        self.assertIn("site:nvidia.com", search.call_args_list[0].args[0])
+        self.assertIn("site:bestbuy.com", search.call_args_list[0].args[0])
+        self.assertEqual(search.call_args_list[0].kwargs["relevance_query"], query)
+        self.assertEqual(search.call_args_list[1].args[0], query)
+        self.assertIn("broad fallback", result["source"])
+        self.assertIn("Broader results are included as fallback", result["warning"])
+        self.assertEqual(len(result["results"]), 4)
+        self.assertTrue(all(
+            any(domain in result["results"][index]["url"] for domain in (
+                "nvidia.com", "bestbuy.com", "newegg.com",
+            ))
+            for index in range(2)
+        ))
+        self.assertTrue(
+            any("newegg.com" in item["url"] for item in result["results"])
+        )
+
+    def test_topic_source_profiles_prefer_official_technical_and_health_sites(self):
+        software = agent.preferred_source_profile(
+            "What is the current Python release?"
+        )
+        health = agent.preferred_source_profile(
+            "What does the CDC recommend for flu prevention?"
+        )
+
+        self.assertEqual(software[0], "software documentation")
+        self.assertIn("python.org", software[1])
+        self.assertEqual(health[0], "health information")
+        self.assertIn("cdc.gov", health[1])
 
     def test_desktop_text_entry_exposes_ui_automation(self):
         tools = selected_tools("Write a message in Notepad")
